@@ -33,7 +33,7 @@ How the code is organised
 All code is in the `GitHub repository <https://github.com/theheking/evans_scRNA_A20>`_ and archived on Zenodo.
 ``analysis/`` holds R Markdown notebooks in numbered parts that follow the paper, ``bash/`` holds the cluster scripts
 in the order they run, and ``pipeline/`` rebuilds the processed matrix from FASTQ. Samples are labelled with
-de-identified IDs only.
+de-identified IDs only. Each notebook page shows its figures and tables; click *Show code* to see how they were made.
 
 .. toctree::
    :maxdepth: 1
@@ -56,5 +56,4 @@ de-identified IDs only.
    :maxdepth: 1
    :caption: More
 
-   code/rendered_reports
    not_in_paper

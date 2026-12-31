@@ -6,6 +6,10 @@ import json
 import os
 import re
 import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from report_pages import report_to_cells  # noqa: E402
 
 # -- Project information -----------------------------------------------------
 project = 'Familial Investigation into Evans Syndrome'
@@ -23,12 +27,13 @@ templates_path = ['_templates']
 exclude_patterns = ['_build', '**.ipynb_checkpoints']
 nbsphinx_execute = 'never'
 nbsphinx_allow_errors = True
-# Links from notebook pages to the knitted reports point at files copied in by html_extra_path, not at sources.
-suppress_warnings = ['nbsphinx.localfile']
+nbsphinx_prompt_width = '0'
 
 # -- Options for HTML output -------------------------------------------------
 html_theme = 'sphinx_rtd_theme'
-html_static_path = ['_static'] if os.path.isdir(os.path.join(os.path.dirname(__file__), '_static')) else []
+html_static_path = ['_static']
+html_css_files = ['custom.css']
+html_js_files = ['custom.js']
 
 # -- Code pages ----------------------------------------------------------------
 # Every script and notebook in pipeline/ and analysis/ gets its own page, generated at build time into
@@ -49,24 +54,19 @@ LANG = {'.sh': 'bash', '.py': 'python', '.R': 'r'}
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 OUT = os.path.join(HERE, 'code')
-# Knitted notebooks (tools/render_reports.R) live in reports/<path>.html and are published as-is at <path>.html.
+# Knitted notebooks (tools/render_reports.R) live in reports/<path>.html. A notebook with a report gets one page made
+# from it (text, folded code, figures and tables); without one, the page shows the code only.
 REPORTS = os.path.join(ROOT, 'reports')
-html_extra_path = [REPORTS] if os.path.isdir(REPORTS) else []
 
 
 def report_for(rel):
-    """Path (relative to the site root) of the knitted report for a notebook, or None."""
-    html = os.path.splitext(rel)[0] + '.html'
-    return html if os.path.isfile(os.path.join(REPORTS, html)) else None
+    """Path of the knitted report for a notebook, or None."""
+    path = os.path.join(REPORTS, os.path.splitext(rel)[0] + '.html')
+    return path if os.path.isfile(path) else None
 
 
-def report_link_html(rel):
-    html = report_for(rel)
-    return f'[Rendered report with outputs and figures (HTML)](../../{html})' if html else None
-
-
-def _title_and_link(rel):
-    return [f'# {os.path.basename(rel)}\n', '\n', f'Source: [{rel}]({REPO}{rel})\n']
+def _title_and_link(rel, title=None, note=''):
+    return [f'# {title or os.path.basename(rel)}\n', '\n', f'Source: [{rel}]({REPO}{rel})' + note + '\n']
 
 
 def _nb(cells, lang):
@@ -98,8 +98,10 @@ def rmd_to_ipynb(path, rel):
         t = re.search(r'^title:\s*"?(.*?)"?\s*$', m.group(1), flags=re.M)
         title = t.group(1) if t else None
         text = text[m.end():]
-    link = report_link_html(rel)
-    cells = [_md(_title_and_link(rel) + ([f'\n*{title}*\n'] if title else []) + ([f'\n{link}\n'] if link else []))]
+    report = report_for(rel)
+    if report:
+        return _nb([_md(_title_and_link(rel, title))] + report_to_cells(report), 'r')
+    cells = [_md(_title_and_link(rel, title, '. Code only: this notebook is not rendered for the website.'))]
     pos = 0
     for c in re.finditer(r'^```\{r[^}]*\}[ \t]*\n(.*?)^```[ \t]*$', text, flags=re.S | re.M):
         prose = re.sub(r'^\\newpage\s*$', '', text[pos:c.start()], flags=re.M).strip()
@@ -161,27 +163,3 @@ def generate_code_pages():
 
 generate_code_pages()
 
-
-def generate_reports_page():
-    """source/code/rendered_reports.rst: one link per knitted notebook, in the order of the sections above."""
-    lines = ['Rendered reports', '================', '',
-             'Each R Markdown notebook knitted to HTML (code, printed output and figures), made with',
-             '``tools/render_reports.R``. The code pages in the sections above link to the same reports.', '']
-    found = []
-    for section, patterns in SECTIONS.items():
-        rels = []
-        for pat in patterns:
-            for path in sorted(glob.glob(os.path.join(ROOT, pat))):
-                rel = os.path.relpath(path, ROOT)
-                if rel.endswith('.Rmd') and report_for(rel) and rel not in found:
-                    found.append(rel); rels.append(rel)
-        if rels:
-            title = section.replace('_', ' ').capitalize()
-            lines += [title, '-' * len(title), '']
-            lines += [f'- `{r} <../{report_for(r)}>`_' for r in rels] + ['']
-    if not found:
-        lines += ['No reports have been rendered yet.', '']
-    open(os.path.join(OUT, 'rendered_reports.rst'), 'w').write('\n'.join(lines))
-
-
-generate_reports_page()

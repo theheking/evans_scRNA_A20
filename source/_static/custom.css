@@ -1,0 +1,8 @@
+/* Notebook pages: figures first, code folded */
+details.nbcode { margin: 0.4em 0 0.8em; }
+details.nbcode > summary { cursor: pointer; color: #2980b9; font-size: 0.9em; user-select: none; }
+details.nboutput-text { margin: 0.4em 0; }
+details.nboutput-text > summary { cursor: pointer; color: #666; font-size: 0.9em; }
+div.nboutput img { max-width: 100%; height: auto; background: #fff; }
+div.nbinput div.prompt, div.nboutput div.prompt { display: none; }
+.wy-nav-content { max-width: 1100px; }

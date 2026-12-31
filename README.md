@@ -31,7 +31,7 @@ Please access the website:
 | [`analysis/`](analysis/README.md) | R Markdown notebooks in numbered parts that follow the paper; these made the published figures |
 | [`bash/`](bash/README.md) | Cluster scripts, in the order they run |
 | [`pipeline/`](pipeline/README.md) | Portable rebuild of the processed matrix from FASTQ in one run |
-| `reports/` | Knitted notebooks (HTML), also on the website |
+| `reports/` | Knitted notebooks (HTML); the website pages are built from these |
 | `source/`, `tools/` | Website source; report rendering and identifier check |
 
 ```
