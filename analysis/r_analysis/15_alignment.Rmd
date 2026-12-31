@@ -1,0 +1,17 @@
+---
+title: "18_alignment"
+output: pdf_document
+date: "2025-10-28"
+---
+
+```{r setup, include=FALSE}
+# devtools::install_github("YuLab-SMU/ggmsa")
+
+library(ggmsa)
+
+nt_sequence <- system.file("extdata", "LeaderRepeat_All.fa", package = "ggmsa")
+nt_sequence <- "./files/alignment_tnf.fa"
+ggmsa(nt_sequence,font = NULL, color = "Chemistry_NT") + 
+    geom_seqlogo(color = "Chemistry_NT") + geom_GC(show.legend = TRUE) 
+
+```

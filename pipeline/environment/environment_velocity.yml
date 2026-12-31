@@ -1,0 +1,15 @@
+# Python environment for 00b_velocyto.sh and 05_velocity.ipynb.
+# After a successful run, pin versions with:  conda env export --no-builds > environment_velocity.lock.yml
+name: evans_velocity
+channels: [conda-forge, bioconda]
+dependencies:
+  - python=3.10
+  - velocyto.py
+  - samtools
+  - scvelo
+  - scanpy
+  - anndata
+  - pyyaml
+  - seaborn
+  - jupyter
+  - nbconvert

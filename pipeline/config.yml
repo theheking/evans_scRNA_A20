@@ -1,0 +1,54 @@
+# Pipeline configuration. Relative paths are resolved from the pipeline/ folder; ~ is expanded.
+# Any path can be overridden with an environment variable of the same name in capitals
+# prefixed by EVANS_, e.g. EVANS_DATA_DIR=/path/to/arrayexpress ./run_pipeline.sh
+
+# ---- Inputs -----------------------------------------------------------------
+# Per-capture filtered count matrices. Two layouts are accepted (checked in this order):
+#  1. ArrayExpress files:  <data_dir>/CAP1_GEX_{matrix.mtx,barcodes.tsv,features.tsv}.gz
+#                          <data_dir>/CAP2_GEX_HTO_*.gz, <data_dir>/CAP3_GEX_HTO_*.gz
+#  2. Cell Ranger output:  <cellranger_dir>/CAP1/outs/filtered_feature_bc_matrix/  (from 00_cellranger.sh)
+data_dir: "~/TNFAIP3_deposition/arrayexpress"
+cellranger_dir: "../data/cellranger"
+velocyto_dir: "../data/velocyto"          # CAP1.loom, CAP2.loom, CAP3.loom (from 00b_velocyto.sh)
+
+# The matrices used for the published figures: Cell Ranger 8.0.0 with a custom Ensembl GRCh38
+# release 77 reference (protein-coding genes, primary chromosomes; see 00_cellranger.sh).
+# The run stops if the input matrices differ. Set either to null to skip the check.
+expected_cellranger: "cellranger-8.0.0"
+expected_n_genes: 19863
+
+# As in the published analysis, cells of the unhashed capture whose barcode also occurs in this
+# hashed capture are removed before merging. Set to null to keep them.
+drop_unhashed_barcodes_shared_with: "CAP2"
+
+sample_design: "config/sample_design.csv"
+hto_feature_ref: "config/cellranger/feature_ref_HTO.csv"
+ig_tr_genes: "resources/ig_tr_genes.txt"  # IG/TR genes removed before clustering
+
+# ---- Outputs ----------------------------------------------------------------
+results_dir: "../results"                 # git-ignored
+
+# ---- Parameters -------------------------------------------------------------
+seed: 11
+use_cache: false      # true reuses intermediate objects only if they are newer than their inputs
+integration_method: "HarmonyIntegration"   # or RPCAIntegration / CCAIntegration
+qc:
+  min_features: 1000
+  max_features: 6500
+  min_counts: 400
+  max_counts: 55000
+  max_percent_mt: 15
+min_celltype_cells: 600
+
+# UMAP layouts change with package versions (Seurat, uwot, irlba) even with fixed seeds. To reproduce the
+# published figures and the UMAP-based label smoothing exactly, step 02 takes the UMAP coordinates from the
+# published processed matrix (<data_dir>/TNFAIP3_ES_scRNA_processed.h5ad), matched by cell name.
+# Set to false to use the newly computed UMAP instead.
+use_published_umap: true   # cell types with fewer cells are dropped from the analysis object
+
+# ScType is sourced at a fixed commit so results do not change when the upstream repo does.
+sctype_repo: "https://raw.githubusercontent.com/IanevskiAleksandr/sc-type/630e15cf1e51f2612eda4ad0406dfb17503fa8c9"
+
+# Optional private list of strings that must never appear in outputs (one per line).
+# Kept outside the repository. Leave as is if the file does not exist.
+identifier_blocklist: "~/TNFAIP3_deposition/private/identifier_blocklist.txt"

@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite it as below."
+title: "evans_scRNA_A20: single-cell analysis code for a family with paediatric Evans syndrome and a TNFAIP3 (A20) splice-site variant"
+type: software
+authors:
+  - family-names: King
+    given-names: Helen
+    affiliation: University of Cambridge; Garvan Institute of Medical Research
+    email: hk627@cam.ac.uk
+repository-code: "https://github.com/theheking/evans_scRNA_A20"
+url: "https://evans-scrna-a20.readthedocs.io/en/latest/"
+license: MIT
+# identifiers:            # add after the first Zenodo release
+#   - type: doi
+#     value: 10.5281/zenodo.XXXXXXX

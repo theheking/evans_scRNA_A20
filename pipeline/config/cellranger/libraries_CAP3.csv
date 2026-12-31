@@ -1,0 +1,3 @@
+fastqs,sample,library_type
+${FASTQ_DIR}/CAP3/GEX/,CAP3,Gene Expression
+${FASTQ_DIR}/CAP3/HTO/,CAP3,Antibody Capture

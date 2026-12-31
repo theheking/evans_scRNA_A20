@@ -1,0 +1,667 @@
+---
+title: "3_analysis"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+```
+
+
+
+
+```{r, setup, include=FALSE}
+library(ggpubr)
+library(ggplot2)
+library(Seurat)
+library(EnsDb.Hsapiens.v86)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(tidyr)
+library(clusterProfiler)
+library(pheatmap)
+library(SeuratObject)
+library(SeuratDisk)
+library(scCustomize)
+library(tidyverse)
+library(ggdendro)
+library(vegan)
+library(rstatix)
+library(colorspace)
+library(cowplot)
+library(ggalluvial)
+# library(monocle3)   # loaded in the original but no monocle3 function is used in this notebook
+library(dplyr)
+library(enrichplot)
+pal2 <- c(
+  "#1f78b4",   "#33a02c",  "#ff7f00",   "#6a3d9a",  "#e31a1c",  "#a6cee3",  "#b2df8a",  "#fdbf6f",  "#cab2d6",  "#fb9a99",  "#ffff99",  "#8dd3c7",  "#d9d9d9",  "#f781bf",  "#999999",  "#bc80bd",  "#ccebc5"   
+)
+
+pal3 <- c("#FC8B9F","#89B432","#645AA4","#F6E6BD", "#EE5A5A", "#315A7B", "#31573F", "#DE73CD",
+           "#81B9E5","#F7A5A7", "#801E1E", "#FF8B00", "#FFB300", "#FFDA00", "#A3D8E0" )
+```
+
+Read in analysis object. The commented section is to make convert the seurat object into a python compatible matrix for importation into scanpy. 
+```{r}
+
+figures_loc <- file.path(PROJECT_DIR, "results/figures/")
+pbmc_analysis <- readRDS(file.path(PROJECT_DIR, "results/objects/04_pbmc_celltype_analysis.rds"))
+pbmc_analysis <- UpdateSeuratObject(pbmc_analysis)
+DefaultAssay(pbmc_analysis) <- "RNA"
+
+
+```
+
+###  Monocyte ClusterProfiler
+
+
+```{r}
+celltype <- "Monocytes"
+Idents(pbmc_analysis) <- "assigned_celltype"
+obj <- subset(pbmc_analysis, idents = celltype)
+Idents(obj) <- "carrier_status"
+# merge on gene (inner join)
+#find the AllMarkers for carrier status in monocytes
+all_markers_cs <- FindAllMarkers(
+  object = obj,
+  only.pos = FALSE,          # only genes up in that group
+  min.pct = 0.1,
+  logfc.threshold = 1,
+  test.use = "wilcox"
+)
+status_groups <- c("Proband","Carrier", "Non-carrier")
+#merge them using rbind
+#addf column for significant anbd differentially expressed and just suigificant
+all_markers_cs$significant <- ifelse(all_markers_cs$p_val_adj < 0.05, TRUE, FALSE)
+all_markers_cs$de <- ifelse((all_markers_cs$p_val_adj < 0.05) & (abs(all_markers_cs$avg_log2FC) > 1), TRUE, FALSE)
+
+all_markers_list_cs <- lapply(status_groups, function(grp) {
+  all_markers_cs %>%
+    filter((all_markers_cs$de==TRUE)&(cluster == grp)) %>%
+    pull(gene) %>%
+    unique()
+})
+#order by Proband, Carrier, Non-carrier
+names(all_markers_list_cs) <- status_groups
+
+#check table the numbner of DE genes
+table(all_markers_cs[all_markers_cs$de==TRUE,]$cluster)
+```
+
+```{r}
+#reorder 
+#use ClusterProfiler::compareCluster to perform GO enrichment analysis
+ego_list <- clusterProfiler::compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun = "enrichGO",
+  OrgDb = org.Hs.eg.db,
+  keyType = "SYMBOL",
+  ont = "BP",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.05,
+  readable = TRUE
+)
+
+clusterProfiler::dotplot(ego_list, showCategory=5) 
+```
+
+
+```{r}
+#repeat cluster profiler for immune signatures
+#use ClusterProfiler::compareCluster to perform GO enrichment analysis
+ego_immune_list <- clusterProfiler::compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun = "enrichGO",
+  OrgDb = org.Hs.eg.db,
+  keyType = "SYMBOL",
+  ont = "CC",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.05,
+  readable = TRUE
+)
+clusterProfiler::dotplot(ego_immune_list, showCategory=6)
+
+```
+
+
+Repeat with KEGGG
+```{r}
+#convert all_markers_list to kegg ids
+all_markers_list_kegg <- lapply(all_markers_list_cs, function(gene_vec) {
+  mapIds(org.Hs.eg.db, keys=gene_vec, column="ENTREZID", keytype="SYMBOL", multiVals="first") %>%
+    na.omit() %>%
+    unique() 
+})
+ego_imm_kegg <- clusterProfiler::compareCluster(
+  geneCluster = all_markers_list_kegg,
+  fun = "enrichKEGG",
+  organism = "hsa",
+  keyType = "kegg",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.05,
+)
+clusterProfiler::dotplot(ego_imm_kegg, showCategory=6)
+```
+
+```{r}
+#repeat cluster profiler for immune signatures
+#use ClusterProfiler::compareCluster to perform GO enrichment analysis
+ego_immune_list <- clusterProfiler::compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun = "enrichGO",
+  OrgDb = org.Hs.eg.db,
+  keyType = "SYMBOL",
+  ont = "MF",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.05,
+  readable = TRUE
+)
+clusterProfiler::dotplot(ego_immune_list, showCategory=15)
+
+```
+
+
+
+```{r}
+#import ./files/c7.all.v2025.1.Hs.json 
+#import the json  file
+c7_json_path <- file.path(PROJECT_DIR, "files/c7.all.v2025.1.Hs.json")
+# read the JSON
+c7_list <- jsonlite::fromJSON(c7_json_path)
+
+# At this point, c7_list is usually a list of gene sets.
+# Typical structure per entry is something like:
+#   $name        (e.g. "GSE12345_TREG_UP")
+#   $genes       (character vector of gene symbols)
+#   $collection  (e.g. "C7")
+#
+# We’ll convert that into TERM2GENE format.
+
+term2gene_df <- map_df(c7_list, function(gs) {
+  data.frame( #make the name of the list
+    term_name   =  gs$msigdbURL,
+    gene_symbol = gs$geneSymbols,
+    stringsAsFactors = FALSE
+  )
+})
+
+#split gs$msigdbURL on / and take the last element as term_name
+term2gene_df <- term2gene_df %>%
+  mutate(term_name = sapply(strsplit(term_name, "/"), function(x) tail(x, n=1))) %>% 
+  dplyr::select(term_name, gene_symbol) %>%
+  distinct()
+
+
+
+immune_enricher_tft <- function(gene_vec) {
+  enricher(
+    gene          = gene_vec,
+    TERM2GENE     = term2gene_df %>%
+                      dplyr::select(term_name, gene_symbol),
+    pAdjustMethod = "BH",
+    pvalueCutoff  = 0.05,
+    qvalueCutoff  = 0.05
+  )
+}
+
+ego_immune_list_imm_tft <- compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun         = immune_enricher_tft
+)
+
+########################################
+## 4. Plot
+########################################
+clusterProfiler::dotplot(ego_immune_list_imm_tft, showCategory = 5) +
+  ggtitle("ImmuneSigDB (C7) enrichment per status group")
+```
+
+
+```{r}
+#import ./files/c7.all.v2025.1.Hs.json 
+#import the json  file
+c3_json_path <- file.path(PROJECT_DIR, "files/c3.tft.v2025.1.Hs.json")
+# read the JSON
+c3_list <- jsonlite::fromJSON(c3_json_path)
+
+# At this point, c7_list is usually a list of gene sets.
+# Typical structure per entry is something like:
+#   $name        (e.g. "GSE12345_TREG_UP")
+#   $genes       (character vector of gene symbols)
+#   $collection  (e.g. "C7")
+#
+# We’ll convert that into TERM2GENE format.
+
+term2gene_df <- map_df(c3_list, function(gs) {
+  data.frame( #make the name of the list
+    term_name   =  gs$msigdbURL,
+    gene_symbol = gs$geneSymbols,
+    stringsAsFactors = FALSE
+  )
+})
+
+#split gs$msigdbURL on / and take the last element as term_name
+term2gene_df <- term2gene_df %>%
+  mutate(term_name = sapply(strsplit(term_name, "/"), function(x) tail(x, n=1))) %>% 
+  dplyr::select(term_name, gene_symbol) %>%
+  distinct()
+
+
+
+immune_enricher_tft <- function(gene_vec) {
+  enricher(
+    gene          = gene_vec,
+    TERM2GENE     = term2gene_df %>%
+                      dplyr::select(term_name, gene_symbol),
+    pAdjustMethod = "BH",
+    pvalueCutoff  = 0.05,
+    qvalueCutoff  = 0.05
+  )
+}
+
+ego_immune_list <- compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun         = immune_enricher_tft
+)
+
+########################################
+## 4. Plot
+########################################
+clusterProfiler::dotplot(ego_immune_list, showCategory = 5) +
+  ggtitle("TFT (C3) enrichment per status group")
+```
+
+
+```{r}
+# Set the identities
+#make carrier status and assigned_celltype
+pbmc_analysis$carrierstatus_celltype <- paste0(pbmc_analysis$carrier_status,"_",pbmc_analysis$assigned_celltype)
+Idents(pbmc_analysis) <- "carrierstatus_celltype"
+all_markers <- FindAllMarkers(
+  object = pbmc_analysis,
+  only.pos = FALSE,          # only genes up in that group
+  min.pct = 0.1,
+  logfc.threshold = 1,
+  test.use = "wilcox"
+)
+# status_groups <- c("Carrier", "Non-carrier", "Proband")
+status_groups <- unique(pbmc_analysis$carrierstatus_celltype)
+all_markers_list <- lapply(status_groups, function(grp) {
+  all_markers %>%
+    filter(cluster == grp,
+           p_val_adj < 0.05) %>%
+    pull(gene) %>%
+    unique()
+})
+
+```
+###  Monocyte ClusterProfiler
+
+
+```{r}
+c3_json_path <- file.path(PROJECT_DIR, "files/c3.tft.v2025.1.Hs.json")
+c3_list <- jsonlite::fromJSON(c3_json_path)
+
+celltype_list <- list()
+for (celltype in c("CD8+ T-cells", "CD4+ T-cells", "Monocytes", "NK cells")) {
+Idents(pbmc_analysis) <- "assigned_celltype"
+obj <- subset(pbmc_analysis, idents = celltype)
+Idents(obj) <- "carrier_status"
+
+all_markers_cs <- FindAllMarkers(
+  object = obj,
+  only.pos = FALSE,          # only genes up in that group
+  min.pct = 0.1,
+  logfc.threshold = 1,
+  test.use = "wilcox"
+)
+status_groups <- c("Proband","Carrier", "Non-carrier")
+#oull
+# status_groups <- unique(pbmc_analysis$carrierstatus_celltype)
+#merge them using rbind
+#addf column for significant anbd differentially expressed and just suigificant
+all_markers_cs$significant <- ifelse(all_markers_cs$p_val_adj < 0.05, TRUE, FALSE)
+all_markers_cs$de <- ifelse((all_markers_cs$p_val_adj < 0.05) & (abs(all_markers_cs$avg_log2FC) > 1), TRUE, FALSE)
+
+all_markers_list_cs <- lapply(status_groups, function(grp) {
+  all_markers_cs %>%
+    filter((all_markers_cs$de==TRUE)&(cluster == grp)) %>%
+    pull(gene) %>%
+    unique()
+})
+#order by Proband, Carrier, Non-carrier
+names(all_markers_list_cs) <- status_groups
+
+#check table the numbner of DE genes
+print(table(all_markers_cs[all_markers_cs$de==TRUE,]$cluster))
+
+
+term2gene_df <- map_df(c3_list, function(gs) {
+  data.frame( #make the name of the list
+    term_name   =  gs$msigdbURL,
+    gene_symbol = gs$geneSymbols,
+    stringsAsFactors = FALSE
+  )
+})
+
+#split gs$msigdbURL on / and take the last element as term_name
+term2gene_df <- term2gene_df %>%
+  mutate(term_name = sapply(strsplit(term_name, "/"), function(x) tail(x, n=1))) %>% 
+  dplyr::select(term_name, gene_symbol) %>%
+  distinct()
+
+
+
+immune_enricher_tft <- function(gene_vec) {
+  enricher(
+    gene          = gene_vec,
+    TERM2GENE     = term2gene_df %>%
+                      dplyr::select(term_name, gene_symbol),
+    pAdjustMethod = "BH",
+    pvalueCutoff  = 0.05,
+    qvalueCutoff  = 0.05
+  )
+}
+
+ego_immune_list <- compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun         = immune_enricher_tft
+)
+celltype_list[[celltype]] <- ego_immune_list
+}
+
+# clusterProfiler::dotplot(ego_immune_list, showCategory = 5) +
+#   ggtitle("TFT (C3) enrichment per status group")
+
+```
+
+
+```{r}
+#plot each Monocytes
+p <- clusterProfiler::dotplot(celltype_list[["Monocytes"]], showCategory = 10) +
+   ggtitle("Monocytes")+
+   scale_fill_gradientn(name = "adjusted p-values", colours = c("navyblue", "white", "darkred"), limits = c(0, 0.05), breaks = c(0, 0.025, 0.05)) + scale_size(range = c(1, 10), breaks = seq(0.01, 0.05, 0.005)) + theme(legend.position="none")
+  
+#set the sizes of 
+#plot each CD8+ T-cells
+p1 <- clusterProfiler::dotplot(celltype_list[["CD8+ T-cells"]], showCategory = 8) +
+  ggtitle("CD8+ T-cells")+
+  scale_fill_gradientn(name = "adjusted p-values", colours = c("navyblue", "white", "darkred"), limits = c(0, 0.05), breaks = c(0, 0.025, 0.05)) + scale_size(range = c(1, 10), breaks = seq(0.01, 0.05, 0.005)) + theme(legend.position="none")
+  
+#plot each CD4+ T-cells
+p2 <- clusterProfiler::dotplot(celltype_list[["CD4+ T-cells"]], showCategory = 8) +
+  ggtitle("CD4+ T-cells")+
+  scale_fill_gradientn(name = "adjusted p-values", colours = c("navyblue", "white", "darkred"), limits = c(0, 0.05), breaks = c(0, 0.025, 0.05)) + scale_size(range = c(1, 10), breaks = seq(0.01, 0.05, 0.005))+ theme(legend.position="none")
+  
+#plot each NK cells
+p3 <- clusterProfiler::dotplot(celltype_list[["NK cells"]], showCategory = 8) +
+  ggtitle("NK cells")+
+ scale_fill_gradientn(name = "adjusted p-values", colours = c("navyblue", "white", "darkred"), limits = c(0, 0.05), breaks = c(0, 0.025, 0.05)) + scale_size(range = c(1, 10), breaks = seq(0.01, 0.05, 0.005))
+  
+#extract legend from one plot
+legend <- get_legend(
+  p3 + theme(legend.position="right") )
+#combine legend with plots
+#remove legned p3
+p3 <- p3 + theme(legend.position="none")
+
+#plot all four and legen
+ppp <- plot_grid(p, p1, p2, p3, ncol = 2)
+#add legend
+final_plot <- plot_grid(ppp, legend, rel_widths = c(3, .4), ncol = 2)
+
+```
+
+
+```{r}
+celltype <- "CD4+ T-cells"
+Idents(pbmc_analysis) <- "assigned_celltype"
+obj <- subset(pbmc_analysis, idents = celltype)
+Idents(obj) <- "carrier_status"
+# merge on gene (inner join)
+#find the AllMarkers for carrier status in monocytes
+all_markers_cs <- FindAllMarkers(
+  object = obj,
+  only.pos = FALSE,          # only genes up in that group
+  min.pct = 0.1,
+  logfc.threshold = 1,
+  test.use = "wilcox"
+)
+status_groups <- c("Proband","Carrier", "Non-carrier")
+#merge them using rbind
+#addf column for significant anbd differentially expressed and just suigificant
+all_markers_cs$significant <- ifelse(all_markers_cs$p_val_adj < 0.05, TRUE, FALSE)
+all_markers_cs$de <- ifelse((all_markers_cs$p_val_adj < 0.05) & (abs(all_markers_cs$avg_log2FC) > 1), TRUE, FALSE)
+
+all_markers_list_cs <- lapply(status_groups, function(grp) {
+  all_markers_cs %>%
+    filter((all_markers_cs$de==TRUE)&(cluster == grp)) %>%
+    pull(gene) %>%
+    unique()
+})
+#order by Proband, Carrier, Non-carrier
+names(all_markers_list_cs) <- status_groups
+
+#check table the numbner of DE genes
+print(table(all_markers_cs[all_markers_cs$de==TRUE,]$cluster))
+
+#import ./files/c7.all.v2025.1.Hs.json 
+#import the json  file
+c3_json_path <- file.path(PROJECT_DIR, "files/c3.tft.v2025.1.Hs.json")
+# read the JSON
+c3_list <- jsonlite::fromJSON(c3_json_path)
+
+# At this point, c7_list is usually a list of gene sets.
+# Typical structure per entry is something like:
+#   $name        (e.g. "GSE12345_TREG_UP")
+#   $genes       (character vector of gene symbols)
+#   $collection  (e.g. "C7")
+#
+# We’ll convert that into TERM2GENE format.
+
+term2gene_df <- map_df(c3_list, function(gs) {
+  data.frame( #make the name of the list
+    term_name   =  gs$msigdbURL,
+    gene_symbol = gs$geneSymbols,
+    stringsAsFactors = FALSE
+  )
+})
+
+#split gs$msigdbURL on / and take the last element as term_name
+term2gene_df <- term2gene_df %>%
+  mutate(term_name = sapply(strsplit(term_name, "/"), function(x) tail(x, n=1))) %>% 
+  dplyr::select(term_name, gene_symbol) %>%
+  distinct()
+
+
+
+immune_enricher_tft <- function(gene_vec) {
+  enricher(
+    gene          = gene_vec,
+    TERM2GENE     = term2gene_df %>%
+                      dplyr::select(term_name, gene_symbol),
+    pAdjustMethod = "BH",
+    pvalueCutoff  = 0.05,
+    qvalueCutoff  = 0.05
+  )
+}
+
+ego_immune_list <- compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun         = immune_enricher_tft
+)
+
+########################################
+## 4. Plot
+########################################
+clusterProfiler::dotplot(ego_immune_list, showCategory = 5) +
+  ggtitle("TFT (C3) enrichment per status group")
+```
+
+
+
+
+```{r}
+celltype <- "NK cells"
+Idents(pbmc_analysis) <- "assigned_celltype"
+obj <- subset(pbmc_analysis, idents = celltype)
+Idents(obj) <- "carrier_status"
+# merge on gene (inner join)
+#find the AllMarkers for carrier status in monocytes
+all_markers_cs <- FindAllMarkers(
+  object = obj,
+  only.pos = FALSE,          # only genes up in that group
+  min.pct = 0.1,
+  logfc.threshold = 1,
+  test.use = "wilcox"
+)
+status_groups <- c("Proband","Carrier", "Non-carrier")
+#merge them using rbind
+#addf column for significant anbd differentially expressed and just suigificant
+all_markers_cs$significant <- ifelse(all_markers_cs$p_val_adj < 0.05, TRUE, FALSE)
+all_markers_cs$de <- ifelse((all_markers_cs$p_val_adj < 0.05) & (abs(all_markers_cs$avg_log2FC) > 1), TRUE, FALSE)
+
+all_markers_list_cs <- lapply(status_groups, function(grp) {
+  all_markers_cs %>%
+    filter((all_markers_cs$de==TRUE)&(cluster == grp)) %>%
+    pull(gene) %>%
+    unique()
+})
+#order by Proband, Carrier, Non-carrier
+names(all_markers_list_cs) <- status_groups
+
+#check table the numbner of DE genes
+print(table(all_markers_cs[all_markers_cs$de==TRUE,]$cluster))
+
+#import ./files/c7.all.v2025.1.Hs.json 
+#import the json  file
+c3_json_path <- file.path(PROJECT_DIR, "files/c3.tft.v2025.1.Hs.json")
+# read the JSON
+c3_list <- jsonlite::fromJSON(c3_json_path)
+
+# At this point, c7_list is usually a list of gene sets.
+# Typical structure per entry is something like:
+#   $name        (e.g. "GSE12345_TREG_UP")
+#   $genes       (character vector of gene symbols)
+#   $collection  (e.g. "C7")
+#
+# We’ll convert that into TERM2GENE format.
+
+term2gene_df <- map_df(c3_list, function(gs) {
+  data.frame( #make the name of the list
+    term_name   =  gs$msigdbURL,
+    gene_symbol = gs$geneSymbols,
+    stringsAsFactors = FALSE
+  )
+})
+
+#split gs$msigdbURL on / and take the last element as term_name
+term2gene_df <- term2gene_df %>%
+  mutate(term_name = sapply(strsplit(term_name, "/"), function(x) tail(x, n=1))) %>% 
+  dplyr::select(term_name, gene_symbol) %>%
+  distinct()
+
+
+
+immune_enricher_tft <- function(gene_vec) {
+  enricher(
+    gene          = gene_vec,
+    TERM2GENE     = term2gene_df %>%
+                      dplyr::select(term_name, gene_symbol),
+    pAdjustMethod = "BH",
+    pvalueCutoff  = 0.05,
+    qvalueCutoff  = 0.05
+  )
+}
+
+ego_immune_list <- compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun         = immune_enricher_tft
+)
+
+########################################
+## 4. Plot
+########################################
+clusterProfiler::dotplot(ego_immune_list, showCategory = 5) +
+  ggtitle("TFT (C3) enrichment per status group")
+```
+
+###  Heatmap
+
+```{r}
+all_markers_filt <- all_markers %>%
+    Add_Pct_Diff() %>%
+    filter(pct_diff > 0.6)
+
+top_markers <- Extract_Top_Markers(marker_dataframe = all_markers_filt, num_features = 2, named_vector = FALSE,
+    make_unique = TRUE)
+```
+
+
+
+```{r}
+Clustered_DotPlot(seurat_object = pbmc_analysis, features = top_markers)
+
+```
+
+
+```{r}
+# At this point, c7_list is usually a list of gene sets.
+# Typical structure per entry is something like:
+#   $name        (e.g. "GSE12345_TREG_UP")
+#   $genes       (character vector of gene symbols)
+#   $collection  (e.g. "C7")
+#
+# We’ll convert that into TERM2GENE format.
+
+term2gene_df <- map_df(c3_list, function(gs) {
+  data.frame( #make the name of the list
+    term_name   =  gs$msigdbURL,
+    gene_symbol = gs$geneSymbols,
+    stringsAsFactors = FALSE
+  )
+})
+
+#split gs$msigdbURL on / and take the last element as term_name
+term2gene_df <- term2gene_df %>%
+  mutate(term_name = sapply(strsplit(term_name, "/"), function(x) tail(x, n=1))) %>% 
+  dplyr::select(term_name, gene_symbol) %>%
+  distinct()
+
+
+
+immune_enricher_tft <- function(gene_vec) {
+  enricher(
+    gene          = gene_vec,
+    TERM2GENE     = term2gene_df %>%
+                      dplyr::select(term_name, gene_symbol),
+    pAdjustMethod = "BH",
+    pvalueCutoff  = 0.05,
+    qvalueCutoff  = 0.05
+  )
+}
+
+ego_immune_list <- compareCluster(
+  geneCluster = all_markers_list_cs,
+  fun         = immune_enricher_tft
+)
+
+########################################
+## 4. Plot
+########################################
+clusterProfiler::dotplot(ego_immune_list, showCategory = 5) +
+  ggtitle("TFT (C3) enrichment per status group")
+```
+

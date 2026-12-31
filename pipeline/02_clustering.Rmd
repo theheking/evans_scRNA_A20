@@ -1,0 +1,273 @@
+---
+title: "02 QC, integration, clustering and SingleR annotation"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_depth: 2
+    number_sections: true
+params:
+  config: "config.yml"
+---
+
+Input: `results/objects/01_pbmc_demux.rds`. Output: `results/objects/02_pbmc_celltype.rds`.
+
+Intermediate objects (batch integration, SingleR predictions) are cached in `results/objects/`. They are only
+re-used when `use_cache: true` **and** they are newer than the demultiplexed object, so re-running step 01
+always propagates.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(celldex)
+library(Seurat)
+library(SingleR)
+library(pheatmap)
+library(viridis)
+library(openxlsx)
+library(dplyr)
+library(ggpubr)
+library(FNN)
+library(tidyr)
+library(scCustomize)
+library(knitr)
+source("R/utils.R")
+source("../analysis/R/palettes.R")   # shared figure colours
+cfg <- load_config(params$config)
+set.seed(cfg$seed)
+
+pal1 <- c("#1f78b4","#80b643", "#dbb03b", "#33a9dc","#00c100", "#82d7e2",  "#c73558","#de8a93","#94e2e9", "#5dc1b4", "#95dfc9", "#bca3ec", "#f9b1c0", "#e2b1a2", "#ea6996", "#ddc15e",   "#b3735a" )
+pal2 <- c("#1f78b4",   "#33a02c",  "#ff7f00",   "#6a3d9a",  "#e31a1c",  "#a6cee3",  "#b2df8a",  "#fdbf6f",  "#cab2d6",  "#fb9a99",  "#ffff99",  "#8dd3c7",  "#d9d9d9",  "#f781bf",  "#999999",  "#bc80bd",  "#ccebc5")
+pal3 <- c("#FC8B9F","#89B432","#645AA4","#F6E6BD", "#EE5A5A", "#315A7B", "#31573F", "#DE73CD", "#81B9E5","#F7A5A7", "#801E1E", "#FF8B00", "#FFB300", "#FFDA00", "#A3D8E0" )
+
+input_rds <- obj_path(cfg, "01_pbmc_demux.rds")
+igh_genes <- read.table(cfg$ig_tr_genes, quote = "\"", comment.char = "")
+pbmc10k <- readRDS(input_rds)
+
+supptabletwo <- pbmc10k@meta.data %>%
+  group_by(sample_id, family_member, carrier_status) %>%
+  summarise(n_pre_filtering = n(), .groups = "drop") %>% as.data.frame()
+kable(supptabletwo, caption = "Cells before filtering")
+```
+
+## Remove immunoglobulin and T-cell receptor genes
+
+Donor-specific IG/TR genes are removed so they do not drive clustering.
+
+```{r ig-tr}
+print(dim(pbmc10k))
+pbmc10k <- subset(pbmc10k, features = rownames(pbmc10k)[!rownames(pbmc10k) %in% igh_genes$V1])
+print(dim(pbmc10k))
+```
+
+## Batch integration
+
+The RNA layers are split by `batch` (one per capture) and integrated with the method set in `config.yml`.
+
+```{r integration}
+integration_method <- cfg$integration_method
+reduction_name <- c(HarmonyIntegration = "integrated.harmony", RPCAIntegration = "integrated.rpca",
+                    CCAIntegration = "integrated.cca")[[integration_method]]
+integrated_rds <- obj_path(cfg, paste0("02_integrated_", reduction_name, ".rds"))
+
+pbmc10k <- cached(integrated_rds, input_rds, use_cache = cfg$use_cache, {
+  DefaultAssay(pbmc10k) <- "RNA"
+  pbmc10k <- NormalizeData(pbmc10k)
+  pbmc10k <- FindVariableFeatures(pbmc10k, selection.method = "vst", nfeatures = 2000)
+  pbmc10k <- ScaleData(pbmc10k)
+  pbmc10k <- RunPCA(pbmc10k, verbose = FALSE)
+  pbmc10k <- FindNeighbors(pbmc10k, dims = 1:30)
+  pbmc10k <- FindClusters(pbmc10k, resolution = 0.4, verbose = TRUE, random.seed = cfg$seed, algorithm = 4, method = "igraph")
+  ggsave(fig_path(cfg, "2_pre_mergeelbowplot.pdf"), ElbowPlot(pbmc10k, ndims = 50))
+  pbmc10k <- RunUMAP(pbmc10k, dims = 1:30, reduction.name = "umap.unintegrated")
+  pbmc10k[["RNA"]] <- split(pbmc10k[["RNA"]], f = pbmc10k$batch)
+  pbmc10k <- IntegrateLayers(object = pbmc10k, method = integration_method, orig.reduction = "pca",
+                             new.reduction = reduction_name, verbose = TRUE)
+  JoinLayers(pbmc10k)
+})
+```
+
+## Dimensionality reduction, clustering and cell-cycle scoring
+
+```{r reduction}
+pbmc10k <- NormalizeData(pbmc10k)
+pbmc10k <- FindVariableFeatures(pbmc10k, selection.method = "vst", nfeatures = 2000)
+pbmc10k <- ScaleData(pbmc10k)
+pbmc10k <- RunPCA(pbmc10k, verbose = FALSE)
+pbmc10k <- FindNeighbors(pbmc10k, dims = 1:30)
+pbmc10k <- FindClusters(pbmc10k, resolution = 0.4, verbose = FALSE, algorithm = 4, method = "igraph", random.seed = cfg$seed)
+plot <- ElbowPlot(pbmc10k, ndims = 50)
+pbmc10k <- RunUMAP(pbmc10k, dims = 1:25, reduction.name = "umap")
+
+s.genes <- cc.genes$s.genes
+g2m.genes <- cc.genes$g2m.genes
+pbmc10k <- CellCycleScoring(pbmc10k, s.features = s.genes, g2m.features = g2m.genes, set.ident = TRUE)
+# As in the original analysis, the "pca" reduction is then replaced by a PCA on cell-cycle genes.
+pbmc10k <- RunPCA(pbmc10k, features = c(s.genes, g2m.genes), approx = FALSE)
+ggsave(fig_path(cfg, "2_elbowplot.pdf"), plot)
+```
+
+```{r umaps, fig.width=12, fig.height=5}
+DimPlot(pbmc10k, reduction = "umap.unintegrated", group.by = "family_member")
+DimPlot(pbmc10k, reduction = reduction_name, group.by = "family_member")
+DimPlot(pbmc10k, reduction = "umap", group.by = c("family_member", "Phase"))
+```
+
+```{r dimheatmap, fig.width=12, fig.height=10}
+plot <- DimHeatmap(pbmc10k, dims = 1, cells = 500, balanced = TRUE, fast = FALSE)
+ggsave(fig_path(cfg, "2_dim_heatmap.pdf"), plot)
+plot <- DimHeatmap(pbmc10k, dims = 1:6, cells = 500, balanced = TRUE, fast = FALSE)
+ggsave(fig_path(cfg, "2_dim_heatmap_dim6.pdf"), plot)
+```
+
+## Quality control
+
+```{r qc-plots, fig.width=12, fig.height=5}
+pbmc10k[["percent.mt"]] <- PercentageFeatureSet(pbmc10k, pattern = "^MT-")
+Idents(pbmc10k) <- "family_member"
+qc_violin <- function(y, ylab, cut) {
+  ggviolin(pbmc10k@meta.data, x = "family_member", y = y, fill = "family_member", xlab = "Sample", ylab = ylab,
+           add = "boxplot", add.params = list(fill = "white")) + rotate_x_text(45) +
+    geom_hline(yintercept = cut, linetype = "dashed", color = "grey")
+}
+qc_violin("percent.mt", "Percent MT", 10)
+qc_violin("nFeature_RNA", "Number of genes per cell", 400)
+qc_violin("nCount_RNA", "Total UMIs per cell", 1000)
+QC_Histogram(seurat_object = pbmc10k, features = "percent.mt", low_cutoff = 15)
+QC_Plot_UMIvsGene(seurat_object = pbmc10k, meta_gradient_name = "percent.mt", low_cutoff_gene = 400, low_cutoff_UMI = 1000,
+                  high_cutoff_UMI = 55000, high_cutoff_gene = 6500, meta_gradient_low_cutoff = 20,
+                  x_axis_label = "UMIs per Cell", y_axis_label = "Genes per Cell")
+QC_Plot_GenevsFeature(seurat_object = pbmc10k, feature1 = "percent.mt", low_cutoff_gene = 400,
+                      high_cutoff_gene = 6500, high_cutoff_feature = 15)
+```
+
+Negatives and doublets are removed, then cells outside the thresholds in `config.yml`
+(defaults: genes 1,000–6,500, UMIs 400–55,000, mitochondrial < 15%).
+
+```{r qc-filter, fig.width=12, fig.height=5}
+q <- cfg$qc
+pbmc10k <- subset(pbmc10k, subset = sample_id != "Negative")
+pbmc10k <- subset(pbmc10k, subset = sample_id != "Doublet")
+print(dim(pbmc10k))
+pbmc10k <- subset(pbmc10k, subset = nFeature_RNA > q$min_features & percent.mt < q$max_percent_mt &
+                    nCount_RNA > q$min_counts & nCount_RNA < q$max_counts & nFeature_RNA < q$max_features)
+print(dim(pbmc10k))
+FeatureScatter(pbmc10k, feature1 = "nCount_RNA", feature2 = "percent.mt")
+FeatureScatter(pbmc10k, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+```
+
+## UMAP coordinates
+
+With `use_published_umap: true` (the default) the UMAP coordinates are taken from the published processed matrix,
+matched by cell name, so the figures and the UMAP-based label smoothing below are identical to the published
+analysis. The run stops if the cells after QC are not exactly the published cells. The newly computed UMAP is
+kept as the `umap.computed` reduction.
+
+```{r published-umap}
+if (isTRUE(cfg$use_published_umap)) {
+  published <- file.path(cfg$data_dir, "TNFAIP3_ES_scRNA_processed.h5ad")
+  if (!file.exists(published)) stop("use_published_umap is true but ", published, " does not exist.")
+  pbmc10k <- use_published_umap(pbmc10k, published)
+  cat("Using the published UMAP for", ncol(pbmc10k), "cells.\n")
+} else {
+  cat("Using the UMAP computed in this run.\n")
+}
+```
+
+```{r supptable2}
+supptabletwo_filtered <- pbmc10k@meta.data %>%
+  group_by(sample_id, family_member, carrier_status) %>%
+  summarise(n_post_filtering = n(), .groups = "drop") %>% as.data.frame()
+supptabletwo_combined <- merge(supptabletwo, supptabletwo_filtered, by = c("sample_id", "family_member", "carrier_status"))
+write.xlsx(supptabletwo_combined, tab_path(cfg, "supptabletwo.xlsx"))
+kable(supptabletwo_combined, caption = "Supplementary Table 2: cells before and after filtering")
+```
+
+## SingleR annotation (Blueprint/ENCODE)
+
+```{r singler}
+ref <- celldex::BlueprintEncodeData()
+test_assay <- GetAssayData(pbmc10k)
+filtered_rds <- obj_path(cfg, "02_qc_filtered_cells.rds")
+if (!file.exists(filtered_rds) || !identical(readRDS(filtered_rds), colnames(pbmc10k)))
+  saveRDS(colnames(pbmc10k), filtered_rds)          # only touched when the cell set changes
+
+pred <- cached(obj_path(cfg, "02_singler_main.rds"), c(input_rds, filtered_rds), use_cache = cfg$use_cache,
+               SingleR(test = test_assay, ref = ref, labels = ref$label.main))
+pred_fine <- cached(obj_path(cfg, "02_singler_fine.rds"), c(input_rds, filtered_rds), use_cache = cfg$use_cache,
+                    SingleR(test = test_assay, ref = ref, labels = ref$label.fine))
+stopifnot(identical(rownames(pred), colnames(pbmc10k)), identical(rownames(pred_fine), colnames(pbmc10k)))
+
+kable(as.data.frame(table(`Predicted label` = pred$labels)), caption = "SingleR main labels")
+kable(as.data.frame(table(`Predicted label` = pred_fine$labels)), caption = "SingleR fine labels")
+
+supptable_main <- pred %>% as.data.frame() %>% group_by(labels, pruned.labels) %>%
+  summarise(n_post_filtering = n(), .groups = "drop") %>% as.data.frame()
+write.xlsx(supptable_main, tab_path(cfg, "supptablethree_main.xlsx"))
+supptable_fine <- pred_fine %>% as.data.frame() %>% group_by(labels, pruned.labels) %>%
+  summarise(n_post_filtering = n(), .groups = "drop") %>% as.data.frame()
+write.xlsx(supptable_fine, tab_path(cfg, "supptablethree_fine.xlsx"))
+```
+
+```{r singler-plots, fig.width=12, fig.height=5}
+plotScoreHeatmap(pred, annotation_colors = list(Labels = cols_for(pred$labels, celltype_cols)))
+plotScoreHeatmap(pred_fine)
+
+pbmc10k <- AddMetaData(pbmc10k, pred$labels, col.name = "blueprint_labels")
+pbmc10k <- AddMetaData(pbmc10k, pred$pruned.labels, col.name = "blueprint_prunedlabels")
+pbmc10k <- AddMetaData(pbmc10k, pred_fine$labels, col.name = "blueprintfine_labels")
+pbmc10k <- AddMetaData(pbmc10k, pred_fine$pruned.labels, col.name = "blueprintfine_prunedlabels")
+pheatmap(log2(table(Cluster = pbmc10k$blueprint_labels, Assigned = pbmc10k$seurat_clusters) + 10))
+pheatmap(log2(table(Cluster = pbmc10k$blueprintfine_labels, Assigned = pbmc10k$seurat_clusters) + 10))
+```
+
+```{r pca-plots, fig.width=12, fig.height=5}
+pbmc10k$sample_id_celltype <- paste0(pbmc10k$sample_id, "_", pbmc10k$blueprint_prunedlabels)
+pbmc10k$carrierstatus_celltype <- paste0(pbmc10k$family_member, "_", pbmc10k$blueprint_prunedlabels)
+Idents(pbmc10k) <- "sample_id_celltype"
+ggsave(fig_path(cfg, "2_pca_sample_id.pdf"), DimPlot(pbmc10k, reduction = "pca", group.by = "sample_id"))
+plot <- DimPlot(pbmc10k, reduction = "pca", group.by = "blueprint_labels")
+ggsave(fig_path(cfg, "2_pca_celltype.pdf"), plot)
+plot
+```
+
+## Label smoothing
+
+SingleR labels are transferred onto the object itself (RPCA anchors), each Leiden cluster takes its dominant
+label, and each cell then takes the majority label of its 10 nearest neighbours in UMAP space.
+
+```{r smoothing-fn}
+smooth_labels <- function(obj, label_col) {
+  old <- paste0(label_col, "_old")
+  obj@meta.data[[old]] <- obj@meta.data[[label_col]]
+  Idents(obj) <- old
+  anchors <- FindTransferAnchors(reference = obj, query = obj, dims = 1:12, reduction = "rpca")
+  transfer <- TransferData(anchorset = anchors, refdata = obj@meta.data[[old]], dims = 1:12)
+  obj <- AddMetaData(obj, metadata = transfer)
+  obj <- FindClusters(obj, resolution = 0.3, algorithm = 3, random.seed = cfg$seed,
+                      cluster.name = "leiden", group.singletons = FALSE)
+  dominant <- obj@meta.data %>% group_by(leiden, predicted.id) %>% summarise(Count = n(), .groups = "drop_last") %>%
+    mutate(Proportion = Count / sum(Count)) %>% arrange(leiden, desc(Proportion)) %>% slice_head(n = 1) %>% ungroup()
+  obj$raw_assigned_celltype <- plyr::mapvalues(obj$leiden, from = dominant$leiden, to = as.character(dominant$predicted.id))
+  nn <- get.knn(Embeddings(obj, "umap"), k = 10)$nn.index
+  lab <- as.character(obj$raw_assigned_celltype)
+  obj@meta.data[[label_col]] <- vapply(seq_len(nrow(nn)), function(i) names(sort(table(lab[nn[i, ]]), decreasing = TRUE))[1], "")
+  obj
+}
+```
+
+```{r smoothing}
+pbmc10k <- smooth_labels(pbmc10k, "blueprint_labels")
+pbmc10k <- smooth_labels(pbmc10k, "blueprintfine_labels")
+```
+
+```{r final-umaps, fig.width=24, fig.height=10}
+plot1 <- DimPlot(pbmc10k, reduction = "umap", group.by = "family_member", cols = pal3)
+plot2 <- DimPlot(pbmc10k, reduction = "umap", group.by = "blueprint_labels", cols = c(pal1, pal2))
+plot3 <- DimPlot(pbmc10k, reduction = "umap", group.by = "carrier_status", cols = pal2)
+plot4 <- DimPlot(pbmc10k, reduction = "umap", group.by = "blueprintfine_labels", cols = c(pal1, pal2))
+ggarrange(plot1, plot2, plot3, plot4, ncol = 2, nrow = 2)
+plot <- DimPlot(pbmc10k, reduction = "umap", group.by = c("family_member", "blueprint_labels", "carrier_status", "blueprintfine_labels"))
+ggsave(fig_path(cfg, "3_umap_fine.pdf"), plot, units = "in", width = 8, height = 8)
+saveRDS(pbmc10k, obj_path(cfg, "02_pbmc_celltype.rds"))
+```

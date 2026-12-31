@@ -1,0 +1,130 @@
+---
+title: "03 Cell-type confirmation with ScType"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_depth: 2
+    number_sections: true
+params:
+  config: "config.yml"
+---
+
+Input: `results/objects/02_pbmc_celltype.rds`. Output: `results/objects/03_pbmc_celltype_sctype.rds`.
+
+ScType (marker-based) is used as an independent check on the SingleR (reference-based) labels. The ScType code
+and marker database are loaded at the fixed commits set in `config.yml`.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(celldex)
+library(Seurat)
+library(SingleR)
+library(pheatmap)
+library(viridis)
+library(ggalluvial)
+library(openxlsx)
+library(ggpubr)
+library(dplyr)
+library(tidyr)
+library(FNN)
+library(HGNChelper)
+source("R/utils.R")
+cfg <- load_config(params$config)
+set.seed(cfg$seed)
+
+source(file.path(cfg$sctype_repo, "R/gene_sets_prepare.R"))
+source(file.path(cfg$sctype_repo, "R/sctype_score_.R"))
+db_ <- file.path(cfg$sctype_repo, "ScTypeDB_full.xlsx")
+tissue <- "Immune system"
+gs_list <- gene_sets_prepare(db_, tissue)
+
+pbmc_analysis <- readRDS(obj_path(cfg, "02_pbmc_celltype.rds"))
+```
+
+## ScType scores per cluster
+
+```{r sctype}
+seurat_package_v5 <- isFALSE("counts" %in% names(attributes(pbmc_analysis[["RNA"]])))
+scRNAseqData_scaled <- if (seurat_package_v5) as.matrix(pbmc_analysis[["RNA"]]$scale.data) else as.matrix(pbmc_analysis[["RNA"]]@scale.data)
+es.max <- sctype_score(scRNAseqData = scRNAseqData_scaled, scaled = TRUE, gs = gs_list$gs_positive, gs2 = gs_list$gs_negative)
+
+cL_results <- do.call("rbind", lapply(unique(pbmc_analysis@meta.data$seurat_clusters), function(cl) {
+  cluster_cells <- rownames(pbmc_analysis@meta.data[pbmc_analysis@meta.data$seurat_clusters == cl, ])
+  es.max.cl <- sort(rowSums(es.max[, cluster_cells, drop = FALSE]), decreasing = TRUE)
+  head(data.frame(cluster = cl, type = names(es.max.cl), scores = es.max.cl, ncells = length(cluster_cells)), 1)
+}))
+sctype_scores <- cL_results %>% group_by(cluster) %>% top_n(n = 1, wt = scores)
+# Low-confidence clusters (score < ncells / 4) are labelled "Unknown"
+sctype_scores$type[as.numeric(as.character(sctype_scores$scores)) < sctype_scores$ncells / 4] <- "Unknown"
+knitr::kable(sctype_scores[, 1:3], col.names = c("Seurat cluster", "ScType identity", "Score"), row.names = FALSE)
+```
+
+```{r sctype-umap, fig.width=12, fig.height=8}
+pbmc_analysis@meta.data$sctype_classification <- ""
+for (j in unique(sctype_scores$cluster)) {
+  cl_type <- sctype_scores[sctype_scores$cluster == j, ]
+  pbmc_analysis@meta.data$sctype_classification[pbmc_analysis@meta.data$seurat_clusters == j] <- as.character(cl_type$type[1])
+}
+DimPlot(pbmc_analysis, reduction = "umap", repel = TRUE, group.by = "sctype_classification")
+unique(pbmc_analysis$blueprint_labels)
+unique(pbmc_analysis$sctype_classification)
+```
+
+## Label smoothing
+
+The same transfer-and-k-NN smoothing used for the SingleR labels in step 02.
+
+```{r smoothing, warning=FALSE, fig.width=12, fig.height=5}
+pbmc_analysis$sctype_classification_old <- pbmc_analysis$sctype_classification
+Idents(pbmc_analysis) <- "sctype_classification_old"
+anchors <- FindTransferAnchors(reference = pbmc_analysis, query = pbmc_analysis, dims = 1:12, reduction = "rpca")
+transfer_result <- TransferData(anchorset = anchors, refdata = pbmc_analysis$sctype_classification_old, dims = 1:12)
+pbmc_analysis <- AddMetaData(pbmc_analysis, metadata = transfer_result)
+pbmc_analysis <- FindClusters(pbmc_analysis, resolution = 0.3, algorithm = 3, random.seed = cfg$seed,
+                              cluster.name = "leiden", group.singletons = FALSE)
+dominant <- pbmc_analysis@meta.data %>% group_by(leiden, predicted.id) %>% summarise(Count = n(), .groups = "drop_last") %>%
+  mutate(Proportion = Count / sum(Count)) %>% arrange(leiden, desc(Proportion)) %>% slice_head(n = 1) %>% ungroup()
+pbmc_analysis$raw_assigned_celltype <- plyr::mapvalues(pbmc_analysis$leiden, from = dominant$leiden,
+                                                       to = as.character(dominant$predicted.id))
+nn <- get.knn(Embeddings(pbmc_analysis, "umap"), k = 10)$nn.index
+lab <- as.character(pbmc_analysis$raw_assigned_celltype)
+pbmc_analysis$sctype_classification <- vapply(seq_len(nrow(nn)), function(i) names(sort(table(lab[nn[i, ]]), decreasing = TRUE))[1], "")
+DimPlot(pbmc_analysis, reduction = "umap", label = TRUE, repel = TRUE, group.by = "sctype_classification")
+```
+
+## Agreement between ScType and SingleR
+
+```{r alluvial, warning=FALSE, fig.width=12, fig.height=5}
+lineage <- function(x, b, nk, cd8, cd4) ifelse(grepl(b, x), "B-cells", ifelse(grepl(nk, x), "NK cells",
+                                         ifelse(grepl(cd8, x), "CD8+ T-cells", ifelse(grepl(cd4, x), "CD4+ T-cells", "Other"))))
+combine <- data.frame(sctype = lineage(pbmc_analysis$sctype_classification, "B cell", "Natural killer", "CD8", "CD4"),
+                      blueprint = lineage(pbmc_analysis$blueprint_labels, "B-cells", "NK cells", "CD8", "CD4")) %>%
+  group_by(sctype, blueprint) %>% summarise(n = n(), .groups = "drop") %>% arrange(desc(n))
+ggplot(combine, aes(axis1 = sctype, axis2 = blueprint, y = n)) +
+  geom_alluvium(aes(fill = sctype), alpha = 0.75, width = 1/12) +
+  geom_stratum(width = 1/8, fill = "white", color = "grey30") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3) +
+  scale_x_discrete(limits = c("ScType", "Blueprint"), expand = c(0.15, 0.05)) +
+  scale_fill_viridis_d(option = "mako", name = "ScType groups") +
+  theme_minimal() + theme(panel.grid = element_blank(), axis.text.y = element_blank(), axis.title = element_blank())
+```
+
+## Composition per family member
+
+```{r composition, fig.width=12, fig.height=5}
+a <- pbmc_analysis@meta.data %>% group_by(family_member, sctype_classification) %>% summarise(n = n(), .groups = "drop") %>%
+  ggplot(aes(y = family_member, x = n, fill = sctype_classification)) + geom_bar(stat = "identity") +
+  labs(title = "Cell-type composition per individual", x = "Number of cells", y = "Family member")
+ggsave(fig_path(cfg, "9_celltype_composition_sctype_classification.pdf"), a)
+a
+
+df_celltype <- pbmc_analysis@meta.data %>% group_by(family_member, sctype_classification) %>% summarise(n = n(), .groups = "drop") %>%
+  group_by(family_member) %>% mutate(percentage = n / sum(n)) %>% select(-n) %>%
+  spread(sctype_classification, percentage, fill = 0) %>% arrange(family_member) %>% as.data.frame()
+write.csv(df_celltype, tab_path(cfg, "03_sctype_composition.csv"), row.names = FALSE)
+knitr::kable(df_celltype, digits = 3)
+
+saveRDS(pbmc_analysis, obj_path(cfg, "03_pbmc_celltype_sctype.rds"))
+```

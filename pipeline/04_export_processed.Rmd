@@ -1,0 +1,93 @@
+---
+title: "04 Processed matrix and analysis object"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    number_sections: true
+params:
+  config: "config.yml"
+---
+
+Input: `results/objects/03_pbmc_celltype_sctype.rds`. Outputs:
+
+| File | Contents |
+|---|---|
+| `results/processed/TNFAIP3_ES_scRNA_processed.h5ad` | All QC-passed cells: counts, normalised data, embeddings, annotations |
+| `results/processed/cell_metadata.tsv.gz` | Cell metadata of the processed object |
+| `results/objects/04_pbmc_celltype_analysis.rds` | Cell types with more than `min_celltype_cells` cells, used by the downstream analyses |
+| `results/reports/R_sessionInfo.txt` | Package versions used for this run |
+
+```{r setup, message=FALSE, warning=FALSE}
+library(Seurat)
+library(data.table)
+source("R/utils.R")
+source("R/write_h5ad.R")
+cfg <- load_config(params$config)
+pbmc <- readRDS(obj_path(cfg, "03_pbmc_celltype_sctype.rds"))
+```
+
+## Analysis object
+
+Cell types with `min_celltype_cells` or fewer cells (by ScType, then by Blueprint label; thresholds both counted on
+the full object) are removed.
+
+```{r analysis-object}
+n <- cfg$min_celltype_cells
+keep_sctype <- names(which(table(pbmc$sctype_classification) > n))
+keep_blueprint <- names(which(table(pbmc$blueprint_labels) > n))
+Idents(pbmc) <- "sctype_classification"
+pbmc_filt <- subset(pbmc, idents = keep_sctype)
+Idents(pbmc_filt) <- "blueprint_labels"
+pbmc_filt <- subset(pbmc_filt, idents = keep_blueprint)
+cat(ncol(pbmc), "cells in the processed object;", ncol(pbmc_filt), "in the analysis object\n")
+saveRDS(pbmc_filt, obj_path(cfg, "04_pbmc_celltype_analysis.rds"))
+```
+
+## Identifier check
+
+Only de-identified sample IDs may appear. The check uses the private blocklist if one is configured
+(counts only are printed).
+
+```{r id-check}
+md <- pbmc@meta.data
+stopifnot(!any(c("sample_name", "sample_name_celltype") %in% names(md)))
+stopifnot(all(md$sample_id %in% read.csv(cfg$sample_design)$sample_id))
+texts <- c(names(md), colnames(pbmc), unlist(lapply(md, function(x) unique(as.character(x)))))
+hits <- blocklist_hits(cfg, texts)
+if (is.na(hits)) cat("No private blocklist found - skipped.\n") else {
+  cat(hits, "blocklisted strings found\n")
+  if (hits > 0) stop("Identifiers found in the processed metadata.")
+}
+```
+
+## Export the processed matrix (.h5ad)
+
+The object is written straight to AnnData format with `R/write_h5ad.R` (hdf5r), without SeuratDisk, which does
+not work with SeuratObject 5. Normalised data become `X`, raw counts `layers["counts"]`, every reduction
+`obsm["X_<name>"]`, and the cell metadata `obs`.
+
+```{r export}
+exp <- DietSeurat(pbmc, assays = "RNA", layers = c("counts", "data"), dimreducs = Reductions(pbmc))
+for (cn in names(exp@meta.data)) if (is.factor(exp@meta.data[[cn]])) exp@meta.data[[cn]] <- droplevels(exp@meta.data[[cn]])
+
+h5ad <- file.path(cfg$processed_dir, "TNFAIP3_ES_scRNA_processed.h5ad")
+write_h5ad_seurat(exp, h5ad)
+cat("Written:", h5ad, "\n")
+
+fwrite(data.table(cell_id = colnames(pbmc), pbmc@meta.data), file.path(cfg$processed_dir, "cell_metadata.tsv.gz"), sep = "\t")
+```
+
+## Summary
+
+```{r summary}
+knitr::kable(as.data.frame.matrix(table(pbmc$sample_id, pbmc$capture)), caption = "Cells per sample and capture")
+out <- list.files(cfg$processed_dir, full.names = TRUE)
+knitr::kable(data.frame(file = basename(out), size_MB = round(file.size(out) / 1e6, 1), md5 = unname(tools::md5sum(out))))
+
+dir.create(file.path(cfg$results_dir, "reports"), showWarnings = FALSE)
+writeLines(capture.output(sessionInfo()), file.path(cfg$results_dir, "reports", "R_sessionInfo.txt"))
+sessionInfo()
+```

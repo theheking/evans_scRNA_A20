@@ -1,0 +1,21 @@
+{
+  "title": "evans_scRNA_A20: single-cell analysis code for a family with paediatric Evans syndrome and a TNFAIP3 (A20) splice-site variant",
+  "upload_type": "software",
+  "description": "Processing pipeline (Cell Ranger, HTO demultiplexing, QC, integration, clustering, cell-type annotation, RNA velocity) for family-matched single-cell RNA-seq of PBMCs from a family with paediatric Evans syndrome carrying a TNFAIP3 c.-15-2A>G splice-site variant.",
+  "creators": [
+    {
+      "name": "King, Helen",
+      "affiliation": "University of Cambridge; Garvan Institute of Medical Research"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "Evans syndrome",
+    "TNFAIP3",
+    "A20",
+    "single-cell RNA-seq",
+    "NF-kB",
+    "inborn errors of immunity"
+  ],
+  "access_right": "open"
+}

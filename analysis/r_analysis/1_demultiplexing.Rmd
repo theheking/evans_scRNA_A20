@@ -1,0 +1,270 @@
+---
+title: "1 Demultiplexing HTO"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+  toc: true
+  html_notebook: null
+toc_depth: 2
+number_sections: true
+fig_caption: true
+fig_width: 6
+fig_height: 4
+keep_tex: true
+latex_engine: xelatex
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+```
+
+
+\newpage
+## Data Loading and Batch Segmentation
+Initial cell-filtering output from the 10X Genomics Cell Ranger pipeline is imported into a global Seurat object. Because this sequencing run contains multiple multiplexed patient pools, cells are first stratified by their channel origin using the suffix identifier appended to the cell barcodes (e.g., barcodes ending in -2 are assigned to Pool2, while others are assigned to Pool1). 
+
+To prevent cross-contamination during barcode assignment, the global dataset is split into pool-specific Seurat objects. Specific Hashtag Oligonucleotides (HTOs) are then mapped to their respective pools: HTO-1 and HTO-2 for Pool 1, and HTO-3 and HTO-4 for Pool 2.
+
+```{r setup, include=TRUE, message=FALSE, warning=FALSE, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+library(Seurat)
+library(ggvenn)
+library(ggpubr)
+```
+
+Read in the 10X data and create a Seurat object. Label Pool1 and Pool2. Split into Pool 1 and Pool 2 defined Seurat objects.
+
+```{r}
+#read in one sample 10X dataset 
+pbmc10k.data <- Read10X(data.dir = file.path(PROJECT_DIR, "files/cellranger_output/PBMC_NFKB_HTO_POOLED_NOTNORM/filtered_feature_bc_matrix/"))
+
+#create Gene Expression and Antibody Capture assays into seurat object
+pbmc10k <- CreateSeuratObject(counts = pbmc10k.data[["Gene Expression"]], min.cells = 3, min.features = 200)
+#onlt get rownames bveginning with HT
+
+pbmc10k <- AddMetaData(pbmc10k, metadata = ifelse(grepl("-2$", colnames(pbmc10k)), "Pool2", "Pool1"), col.name = "Pool")
+
+#split pbmc10k into pool1 and pool2 this is because rthe HTO is mixed for each pooled population 
+Idents(pbmc10k) <- "Pool"
+
+
+pbmc10_pool1 <- subset(pbmc10k, idents="Pool1")
+pbmc10_pool2 <- subset(pbmc10k, idents="Pool2")
+HTO_genes <- grep("^HTO", rownames(pbmc10k.data[["Antibody Capture"]]), value = TRUE)
+
+pbmc10_pool1[["HTO"]] <- CreateAssayObject(pbmc10k.data[["Antibody Capture"]][HTO_genes[1:2], colnames(x = pbmc10_pool1)], min.cells = 3)
+pbmc10_pool2[["HTO"]] <- CreateAssayObject(pbmc10k.data[["Antibody Capture"]][HTO_genes[3:4], colnames(x = pbmc10_pool2)], min.cells = 3)
+```
+
+\newpage
+## Demultiplexing using HTO Demux
+To resolve individual sample identities within each pool, Hashtag Oligo (HTO) features are isolated and normalized using a Centered Log-Ratio (CLR) transformation. This normalization accounts for variations in sequencing depth across cell barcodes and minimizes background noise.
+Demultiplexing is performed via the HTODemux function using a positive quantile threshold of 0.95. For computational efficiency given the large scale of this dataset, the CLARA (Clustering Large Applications) algorithm—a sampling-based variation of $k$-medoids clustering—is applied to categorize cell barcodes into three distinct global classifications:
+- Singlets: Cells confidently matching a single unique HTO barcode.
+- Doublets: Cells showing high signal for multiple HTO barcodes, indicating a cellular doublet or co-encapsulation event.
+- Negatives: Droplets containing insufficient HTO signal for accurate assignment.
+
+Successful classification is visually verified using bilateral feature scatter plots and ridge plots of normalized HTO expression across individual cell clusters.
+
+In this study, which retained over 73,000 high-quality singlets. 
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+DefaultAssay(pbmc10_pool1) <- "HTO"
+pbmc10_pool1 <- NormalizeData(pbmc10_pool1, assay = "HTO",normalization.method="CLR")
+pbmc10_pool1 <- HTODemux(pbmc10_pool1, assay = "HTO",positive.quantile = 0.95,kfunc="clara",seed=11, nsamples=5)
+
+table(pbmc10_pool1$HTO_classification.global)
+Idents(pbmc10_pool1) <- "hash.ID"
+FeatureScatter(pbmc10_pool1, feature1="HTO-1-C0251",feature2="HTO-2-C0252" ,pt.size = 0.1, ncol = 2)
+
+
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+RidgePlot(pbmc10_pool1, assay = "HTO", features = rownames(pbmc10_pool1[["HTO"]]), ncol = 2)
+```
+
+\newpage
+## Repeat for Pool 2. 
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+DefaultAssay(pbmc10_pool2) <- "HTO"
+pbmc10_pool2 <- NormalizeData(pbmc10_pool2, assay = "HTO",normalization.method="CLR")
+pbmc10_pool2 <- HTODemux(pbmc10_pool2, assay = "HTO",positive.quantile = 0.95,kfunc="clara",seed=11, nsamples=5)
+
+table(pbmc10_pool2$HTO_classification.global)
+Idents(pbmc10_pool2) <- "hash.ID"
+FeatureScatter(pbmc10_pool2, feature1="HTO-3-C0253",feature2="HTO-4-C0254", cells=colnames(pbmc10_pool2)[pbmc10_pool2@meta.data$Pool=="Pool2"] ,pt.size = 0.1, ncol = 2)
+
+
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+RidgePlot(pbmc10_pool2, assay = "HTO", features = rownames(pbmc10_pool2[["HTO"]]), ncol = 2)
+```
+
+\newpage
+## Assessing Data Quality Using nCount_RNA
+Following individual demultiplexing, both pools are merged back into a single object to perform quality control validation across the global classifications. We analyze individual count depth using the total number of detected RNA molecules (nCount_RNA).
+
+This step serves as an essential sanity check: technical doublets are expected to exhibit a significantly higher distribution of RNA counts due to the dual-cell capture, whereas negative droplets typically demonstrate depressed library sizes characteristic of ambient RNA background.
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+#merge the two pools back together
+pbmc10k <- merge(pbmc10_pool1, y = pbmc10_pool2)
+
+ggviolin(data=pbmc10k@meta.data, x="HTO_classification.global", y="nCount_RNA", add="boxplot", fill="HTO_classification.global", palette = "jco", xlab="HTO_classification.global", ylab="nCount_RNA", main="nCount_RNA by HTO_classification.global")
+```
+
+
+
+\newpage
+## Assign Sample Names Based on HTO Classification
+
+Confident singlets are mapped from their abstract hashtag IDs (HTO-1 through HTO-4) back to their biological donor codes representing distinct family members (BROTHER, MOTHER, FATHER, and P1_postSCTx).
+
+Simultaneously, an independent, non-multiplexed 10X Genomics single-cell matrix representing the baseline, pre-treatment sample (P1_preSCTx) is imported. This standalone sample is designated with its appropriate metadata before downstream integration with the multiplexed cohort.
+
+```{r, include=FALSE}
+#add metadata to the sample "HTO-2-C0252" "HTO-3-C0253""HTO-4-C0254"
+sample_id <- ifelse(pbmc10k@meta.data[["hash.ID"]] =="HTO-1-C0251", "BROTHER", 
+                      ifelse(pbmc10k@meta.data[["hash.ID"]] =="HTO-2-C0252" , "MOTHER",
+                             ifelse(pbmc10k@meta.data[["hash.ID"]] =="HTO-3-C0253", "FATHER",
+                             ifelse(pbmc10k@meta.data[["hash.ID"]] =="HTO-4-C0254", "P1_postSCTx",
+                             ifelse(pbmc10k@meta.data[["hash.ID"]] =="Negative", "Negative","Doublet")))))
+
+pbmc10k <- AddMetaData(pbmc10k, metadata = sample_id, col.name = "sample_id")
+
+pbmc10k_sample <- Read10X(data.dir = file.path(PROJECT_DIR, "files/cellranger_output/CAP1/filtered_feature_bc_matrix/"))
+#create Gene Expression and Antibody Capture assays into seurat object
+pbmc10k_sample <- CreateSeuratObject(counts = pbmc10k_sample, min.cells = 3, min.features = 200)
+#find columns that are nmopt in colnames(pbmc10k@meta.data)
+#add sample name to metadata
+pbmc10k_sample <- AddMetaData(pbmc10k_sample, metadata = "P1_preSCTx", col.name = "sample_id")
+#remove columns that are not in colnames
+colnames_remove <- colnames(pbmc10k@meta.data)  [!colnames(pbmc10k@meta.data)  %in%colnames(pbmc10k_sample@meta.data) ]
+
+
+```
+
+
+\newpage
+## Pool Overlap Check
+To ensure technical robustness prior to merging the datasets, a barcode overlap analysis is conducted. Using a Venn diagram visualization (ggvenn), we verify that cell barcodes from independent pools and the standalone sample do not contain identical, overlapping barcode strings. Identifying and resolving barcode collisions ensures that cells are not erroneously aggregated or misassigned during full cohort merging.
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+#check the cell barcode tags for ADT and RNA 
+x <- list(
+  Pool1 = colnames(pbmc10_pool1[["RNA"]]),
+  Pool2 = colnames(pbmc10_pool2[["RNA"]]) ,
+  Individual = colnames(pbmc10k_sample[["RNA"]])
+)
+ggvenn(
+  x, 
+  fill_color = c("#0073C2FF", "#EFC000FF", "#868686FF", "#CD534CFF"),
+  stroke_size = 0.5, set_name_size = 4
+  )
+```
+
+
+\newpage
+## Merge all samples into one Seurat Object
+For the final step of the preprocessing pipeline, technical HTO assay layers are dropped to standardize object architecture. Overlapping barcodes are filtered out, and the multiplexed pools are integrated with the standalone baseline sample into a unified Seurat object using the merge and JoinLayers commands.
+
+To facilitate downstream analysis, complex familial, clinical, and experimental metadata are appended to the consolidated object:
+
+- Family Member: Identifies the biological relationship (Mother, Father, Brother, Proband).
+
+- Carrier Status: Categorizes donors based on genetic mutation status (Carrier, Non-carrier, Proband).
+
+- Batch: Tracks technical processing groups to control for potential batch effects.
+
+The fully curated object is exported as a compressed .rds file for downstream dimensionality reduction, clustering, and differential expression modeling.
+
+```{r,include=FALSE}
+#drop HTO assay from pbmc10k and then merge 
+pbmc10k_test <- pbmc10k
+pbmc10k_test@meta.data[colnames_remove] <- NULL
+DefaultAssay(pbmc10k_test) <- "RNA"
+pbmc10k_test[[ "HTO"]] <- NULL
+#add pbmc10k to pbmc10k_sample
+#remove the colnames(pbmc10_pool2[["RNA"]]) from pbmc10k_sample
+pbmc10k_sample <- pbmc10k_sample[,!colnames(pbmc10k_sample) %in% colnames(pbmc10_pool1[["RNA"]])]
+pbmc10k_test <- merge(pbmc10k_test, y = pbmc10k_sample)
+pbmc10k_test<- JoinLayers(pbmc10k_test,  assay = "RNA")
+
+metadata_info <- read.csv(file.path(PROJECT_DIR, "pipeline/config/sample_design.csv"))   # de-identified sample table
+
+#add familial relationship to metadata
+#merge metadata with current pbcm10k_test metadata
+carrier <- ifelse(pbmc10k_test@meta.data[["sample_id"]] =="BROTHER", "Carrier", 
+                      ifelse(pbmc10k_test@meta.data[["sample_id"]] =="MOTHER" , "Carrier",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="FATHER", "Non-carrier",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="P1_postSCTx", "Non-carrier",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="P1_preSCTx", "Proband",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="Negative", "Negative","Doublet"))))))#add familial relationship to metadata
+
+family <- ifelse(pbmc10k_test@meta.data[["sample_id"]] =="BROTHER", "Brother", 
+                      ifelse(pbmc10k_test@meta.data[["sample_id"]] =="MOTHER" , "Mother",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="FATHER", "Father",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="P1_postSCTx", "Proband Post SC",
+                              ifelse(pbmc10k_test@meta.data[["sample_id"]] =="P1_preSCTx", "Proband",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="Negative", "Negative","Doublet"))))))#add familial relationship to metadata
+#merge metadata with current pbcm10k_test metadata
+batch <- ifelse(pbmc10k_test@meta.data[["sample_id"]] =="BROTHER", "1", 
+                      ifelse(pbmc10k_test@meta.data[["sample_id"]] =="MOTHER" , "1",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="FATHER", "2",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="P1_postSCTx", "2",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="P1_preSCTx", "3",
+                             ifelse(pbmc10k_test@meta.data[["sample_id"]] =="Negative", "Negative","Doublet"))))))#add familial relationship to metadata
+
+
+pbmc10k_test <- AddMetaData(pbmc10k_test, metadata = family, col.name = "family_member")
+#add carrier status   
+pbmc10k_test <- AddMetaData(pbmc10k_test, metadata = carrier, col.name = "carrier_status")
+pbmc10k_test <- AddMetaData(pbmc10k_test, metadata = batch, col.name = "batch")
+
+#finally save as Rds object for lkoading 
+saveRDS(pbmc10k_test, file = file.path(PROJECT_DIR, "files/r_analysis/pbmc10k.rds"))
+
+```
+
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+knitr::kable(metadata_info, 
+             caption = "Supplementary Table 1: Metadata Information", 
+             align = "l")
+
+# 2. Get the number of cells per family member
+df_family <- as.data.frame(table(pbmc10k_test$family_member))
+colnames(df_family) <- c("Family Member", "Cell Count")
+
+knitr::kable(df_family, 
+             caption = "Cell Distribution by Family Member", 
+             align = "c")
+
+# 3. Get the number of cells per carrier status
+df_carrier <- as.data.frame(table(pbmc10k_test$carrier_status))
+colnames(df_carrier) <- c("Carrier Status", "Cell Count")
+
+knitr::kable(df_carrier, 
+             caption = "Cell Distribution by Carrier Status", 
+             align = "c")
+
+# 4. Get the number of cells per batch
+df_batch <- as.data.frame(table(pbmc10k_test$batch))
+colnames(df_batch) <- c("Batch", "Cell Count")
+
+knitr::kable(df_batch, 
+             caption = "Cell Distribution by Technical Batch", 
+             align = "c")
+
+```
+
+

@@ -1,0 +1,2 @@
+fastqs,sample,library_type
+${FASTQ_DIR}/CAP1/GEX/,CAP1,Gene Expression

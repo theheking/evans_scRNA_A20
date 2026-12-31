@@ -1,0 +1,183 @@
+---
+title: "01 Demultiplexing (HTO)"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_depth: 2
+    number_sections: true
+params:
+  config: "config.yml"
+---
+
+## Overview
+
+Input: the per-capture filtered count matrices from Cell Ranger (`00_cellranger.sh`), or the identical
+de-identified files deposited at ArrayExpress. Output: one Seurat object with every cell labelled by
+de-identified sample ID (`results/objects/01_pbmc_demux.rds`).
+
+| Capture | Hashtags | Samples |
+|---|---|---|
+| CAP1 | none | proband, pre-SCTx (`P1_preSCTx`) |
+| CAP2 | HTO-1, HTO-2 | brother, mother |
+| CAP3 | HTO-3, HTO-4 | father, proband post-SCTx (`P1_postSCTx`) |
+
+The sample assignment for each hashtag comes from `config/sample_design.csv`. Cells are named
+`<capture>_<barcode>-1`, so barcodes from different captures never collide.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(Seurat)
+library(ggvenn)
+library(ggpubr)
+source("R/utils.R")
+cfg <- load_config(params$config)
+set.seed(cfg$seed)
+design <- read.csv(cfg$sample_design, stringsAsFactors = FALSE, na.strings = "")
+design$hto_id <- gsub("_", "-", design$hto)       # Seurat converts "_" to "-" in feature names
+```
+
+## Input provenance
+
+The run stops here if the matrices are not the current Cell Ranger build (version and gene count set in `config.yml`).
+
+```{r provenance}
+prov <- do.call(rbind, lapply(unique(design$capture), capture_provenance, cfg = cfg))
+knitr::kable(prov, caption = "Input matrices")
+check_provenance(cfg, prov)
+write.csv(prov, tab_path(cfg, "01_input_provenance.csv"), row.names = FALSE)
+```
+
+## Load the hashed captures
+
+The two hashed captures are combined before gene filtering (`min.cells = 3`, `min.features = 200`), then split by
+capture. Each capture keeps only its own two hashtags.
+
+```{r load-hashed}
+hashed <- unique(design$capture[!is.na(design$hto)])
+raw <- lapply(setNames(hashed, hashed), read_capture, cfg = cfg)
+gex <- do.call(cbind, lapply(raw, `[[`, "Gene Expression"))
+adt <- do.call(cbind, lapply(raw, `[[`, "Antibody Capture"))
+
+pbmc <- CreateSeuratObject(counts = gex, min.cells = 3, min.features = 200)
+pbmc$capture <- sub("_.*", "", colnames(pbmc))
+Idents(pbmc) <- "capture"
+
+pools <- lapply(setNames(hashed, hashed), function(cap) {
+  obj <- subset(pbmc, idents = cap)
+  htos <- design$hto[design$capture == cap]
+  obj[["HTO"]] <- CreateAssayObject(adt[htos, colnames(obj)], min.cells = 3)
+  obj
+})
+```
+
+## Demultiplex each capture with HTODemux
+
+HTO counts are CLR-normalised and assigned with `HTODemux` (positive quantile 0.95, CLARA clustering), giving
+singlets, doublets and negatives.
+
+```{r demux, fig.width=12, fig.height=5}
+for (cap in hashed) {
+  obj <- pools[[cap]]
+  DefaultAssay(obj) <- "HTO"
+  obj <- NormalizeData(obj, assay = "HTO", normalization.method = "CLR")
+  obj <- HTODemux(obj, assay = "HTO", positive.quantile = 0.95, kfunc = "clara", seed = cfg$seed, nsamples = 5)
+  print(table(capture = obj$capture, class = obj$HTO_classification.global))
+  Idents(obj) <- "hash.ID"
+  h <- design$hto_id[design$capture == cap]
+  print(FeatureScatter(obj, feature1 = h[1], feature2 = h[2], pt.size = 0.1))
+  print(RidgePlot(obj, assay = "HTO", features = rownames(obj[["HTO"]]), ncol = 2))
+  pools[[cap]] <- obj
+}
+```
+
+## Library size by HTO class
+
+Doublets should have more RNA counts than singlets, and negatives fewer.
+
+```{r ncount, fig.width=12, fig.height=5}
+pbmc_hashed <- merge(pools[[1]], y = pools[-1])
+ggviolin(pbmc_hashed@meta.data, x = "HTO_classification.global", y = "nCount_RNA", add = "boxplot",
+         fill = "HTO_classification.global", palette = "jco")
+```
+
+## Assign sample IDs
+
+```{r assign}
+hash <- as.character(pbmc_hashed$hash.ID)
+sid  <- design$sample_id[match(hash, design$hto_id)]
+sid[hash == "Negative"] <- "Negative"
+sid[hash == "Doublet"]  <- "Doublet"
+stopifnot(!anyNA(sid))
+pbmc_hashed$sample_id <- sid
+
+# Unhashed capture: every cell belongs to one sample
+single <- setdiff(unique(design$capture), hashed)
+pbmc_single <- lapply(single, function(cap) {
+  obj <- CreateSeuratObject(counts = read_capture(cfg, cap)[["Gene Expression"]], min.cells = 3, min.features = 200)
+  obj$capture <- cap
+  obj$sample_id <- design$sample_id[design$capture == cap]
+  obj
+})
+```
+
+## Barcode overlap between captures
+
+The diagram shows how many raw 16-bp barcodes are shared between captures. As in the published analysis,
+cells of the unhashed capture whose barcode also occurs in the capture set by
+`drop_unhashed_barcodes_shared_with` are removed (the original object named cells by barcode only, so these
+could not be told apart).
+
+```{r overlap, fig.width=8, fig.height=5}
+bc <- function(x) sub("^[^_]+_", "", x)
+caps <- c(lapply(setNames(hashed, hashed), function(c) bc(colnames(pools[[c]]))),
+          setNames(lapply(pbmc_single, function(o) bc(colnames(o))), single))
+ggvenn(caps, fill_color = c("#0073C2FF", "#EFC000FF", "#868686FF"), stroke_size = 0.5, set_name_size = 4)
+
+ref_cap <- cfg$drop_unhashed_barcodes_shared_with
+if (!is.null(ref_cap)) {
+  ref_bc <- bc(colnames(pools[[ref_cap]]))
+  pbmc_single <- lapply(pbmc_single, function(o) {
+    drop <- bc(colnames(o)) %in% ref_bc
+    cat(unique(o$capture), ": removing", sum(drop), "cells whose barcode also occurs in", ref_cap, "\n")
+    o[, !drop]
+  })
+}
+```
+
+## Merge and add sample metadata
+
+```{r merge}
+DefaultAssay(pbmc_hashed) <- "RNA"
+pbmc_hashed[["HTO"]] <- NULL
+hto_cols <- setdiff(colnames(pbmc_hashed@meta.data), colnames(pbmc_single[[1]]@meta.data))
+pbmc_hashed@meta.data[hto_cols] <- NULL
+
+pbmc <- merge(pbmc_hashed, y = pbmc_single)
+pbmc <- JoinLayers(pbmc, assay = "RNA")
+pbmc$orig.ident <- pbmc$capture
+
+m <- match(pbmc$sample_id, design$sample_id)
+for (col in c("family_member", "relationship", "timepoint", "carrier_status", "genotype", "batch")) {
+  v <- as.character(design[[col]][m])
+  v[is.na(m)] <- pbmc$sample_id[is.na(m)]          # Negative / Doublet
+  pbmc[[col]] <- v
+}
+saveRDS(pbmc, obj_path(cfg, "01_pbmc_demux.rds"))
+```
+
+## Summary
+
+```{r summary}
+hto <- read.csv(cfg$hto_feature_ref, stringsAsFactors = FALSE)
+st1 <- merge(design, hto[, c("name", "sequence")], by.x = "hto", by.y = "name", all.x = TRUE)
+st1 <- st1[order(st1$capture), c("capture", "hto", "sequence", "sample_id", "family_member", "genotype", "timepoint")]
+knitr::kable(st1, caption = "Supplementary Table 1: samples, captures and hashtags", row.names = FALSE)
+write.csv(st1, tab_path(cfg, "supplementary_table1_samples.csv"), row.names = FALSE)
+
+cells <- as.data.frame(table(capture = pbmc$capture, sample_id = pbmc$sample_id))
+cells <- cells[cells$Freq > 0, ]
+knitr::kable(cells, caption = "Cells per capture and sample (before QC)", row.names = FALSE)
+write.csv(cells, tab_path(cfg, "01_cells_per_sample.csv"), row.names = FALSE)
+```

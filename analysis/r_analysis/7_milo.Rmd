@@ -1,0 +1,220 @@
+---
+title: "Milo"
+output: pdf_document
+date: "2025-08-06"
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+```
+
+
+```{r, setup, include=FALSE}
+library(ggpubr)
+library(ggplot2)
+library(Seurat)
+library(EnsDb.Hsapiens.v86)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(tidyr)
+library(clusterProfiler)
+library(pheatmap)
+library(SeuratObject)
+library(SeuratDisk)
+library(tidyverse)
+library(ggdendro)
+library(vegan)
+library(colorspace)
+library(cowplot)
+library(miloR)
+library(scater)
+figures_loc <- file.path(PROJECT_DIR, "results/figures/")
+
+```
+
+
+
+
+
+
+
+
+
+
+
+```{r}
+#if something present 
+if (file.exists(paste0(figures_loc, "pbmc10k_milo_da_results.rds"))){
+  da_results <- readRDS(paste0(figures_loc, "pbmc10k_milo_da_results.rds"))
+  pbmc_analysis_sce_milo <- readRDS(paste0(figures_loc, "pbmc10k_milo_sce.rds"))
+
+} else {
+pbmc_analysis <- readRDS(file.path(PROJECT_DIR, "results/objects/03_pbmc_celltype_sctype.rds"))
+# assigned_celltype = the final Blueprint cell type (the smoothed labels of Fig. 2A), identical to blueprint_labels
+if (!"assigned_celltype" %in% colnames(pbmc_analysis@meta.data)) pbmc_analysis$assigned_celltype <- pbmc_analysis$blueprint_labels
+#convert pbmc_analysis to SCE
+pbmc_analysis_sce <- as.SingleCellExperiment(pbmc_analysis)
+pbmc_analysis_sce <- runUMAP(pbmc_analysis_sce,  name = 'umap')
+pbmc_analysis_sce_milo <- Milo(pbmc_analysis_sce)
+
+pbmc_analysis_sce_milo <- buildGraph(pbmc_analysis_sce_milo, k = 30, d = 30, reduced.dim = "PCA")
+pbmc_analysis_sce_milo <- makeNhoods(pbmc_analysis_sce_milo, prop = 0.05, k = 30, d=30, refined = TRUE, reduced_dims = "PCA")
+
+pbmc_analysis_sce_milo <- countCells(pbmc_analysis_sce_milo, meta.data = as.data.frame(colData(pbmc_analysis_sce_milo)), sample="sample_id")
+design <- data.frame(colData(pbmc_analysis_sce_milo))[,c("sample_id", "carrier_status")]
+
+## Convert batch info from integer to factor
+design$carrier_status <- as.factor(design$carrier_status) 
+design <- distinct(design)
+rownames(design) <- design$sample_id
+
+
+design <- design[colnames(nhoodCounts(pbmc_analysis_sce_milo)), , drop = FALSE]
+#subset pbmc_analysis_sce_milo to 100 
+bad <- checkSeparation(pbmc_analysis_sce_milo, design.df = design, condition = "carrier_status", min.val = 10)
+keep_ids <- which(!bad)
+da_results <- testNhoods(pbmc_analysis_sce_milo, 
+                         design = ~ carrier_status , 
+                         design.df = design,
+                           norm.method  = "TMM",
+         fdr.weighting = "k-distance" ,
+
+                         subset.nhoods = keep_ids,
+                           robust       = TRUE)
+#save da_resukts
+pbmc_analysis_sce_milo <- buildNhoodGraph(pbmc_analysis_sce_milo)
+
+da_results <- annotateNhoods(pbmc_analysis_sce_milo, da.res=da_results, coldata_col = "carrier_status",subset.nhoods=keep_ids)
+da_results <- annotateNhoods(pbmc_analysis_sce_milo, da_results, coldata_col = "assigned_celltype",subset.nhoods=keep_ids)
+
+
+saveRDS(da_results, file = paste0(figures_loc, "pbmc10k_milo_da_results.rds"))
+saveRDS(pbmc_analysis_sce_milo, file=paste0(figures_loc,"pbmc10k_milo_sce.rds")) }
+```
+
+
+
+
+Milo uses an adaptation of the Spatial FDR correction introduced by cydar, where we correct p-values accounting for the amount of overlap between neighbourhoods. Specifically, each hypothesis test P-value is weighted by the reciprocal of the kth nearest neighbour distance. To use this statistic we first need to store the distances between nearest neighbors in the Milo object. This is done by the calcNhoodDistance function (N.B. this step is the most time consuming of the analysis workflow and might take a couple of minutes for large datasets).
+
+
+
+Now we are all set to test for differential abundance in neighbourhoods. We implement this hypothesis testing in a generalized linear model (GLM) framework, specifically using the Negative Binomial GLM implementation in edgeR.
+
+We first need to think about our experimental design. The design matrix should match each sample to the experimental condition of interest for DA testing. In this case, we want to detect DA between embryonic stages, stored in the stage column of the dataset colData. We also include the sequencing.batch column in the design matrix. This represents a known technical covariate that we want to account for in DA testing.
+
+Now we can do the DA test, explicitly defining our experimental design. In this case, we want to test for differences between experimental stages, while accounting for the variability between technical batches (You can find more info on how to use formulas to define a testing design in R here)
+
+
+
+```{r}
+plotReducedDim(pbmc_analysis_sce_milo, colour_by="family_member", dimred = "umap") 
+```
+
+```{r}
+da_results %>%
+  arrange(SpatialFDR) %>%
+  head() 
+```
+
+
+
+```{r}
+ggplot(da_results, aes(PValue)) + geom_histogram(bins=50)
+
+```
+
+
+```{r}
+ggplot(da_results, aes(logFC, -log10(SpatialFDR))) + 
+  geom_point() +
+  geom_hline(yintercept = 1) ## Mark significance threshold (10% FDR)
+
+```
+
+
+
+
+
+```{r}
+
+## Plot single-cell UMAP
+umap_pl <- plotReducedDim(pbmc_analysis_sce_milo, dimred = "umap", colour_by="carrier_status", text_by = "assigned_celltype", 
+                          text_size = 3, point_size=0.5) +
+  guides(fill="none")
+
+## Plot neighbourhood graph
+# Newer miloR returns rows only for the tested neighbourhoods (subset.nhoods), but the graph plot needs one
+# row per neighbourhood: untested ones are added as not significant (logFC 0, SpatialFDR 1).
+n_nhoods <- ncol(nhoods(pbmc_analysis_sce_milo))
+da_plot <- da_results
+if (nrow(da_plot) < n_nhoods) {
+  extra <- setdiff(seq_len(n_nhoods), da_plot$Nhood)
+  pad <- da_plot[rep(1, length(extra)), , drop = FALSE]
+  pad[] <- lapply(pad, function(v) { v[] <- NA; v })
+  pad$Nhood <- extra; pad$logFC <- 0; pad$SpatialFDR <- 1
+  if ("PValue" %in% names(pad)) pad$PValue <- 1
+  if ("FDR" %in% names(pad)) pad$FDR <- 1
+  da_plot <- rbind(da_plot, pad)
+  da_plot <- da_plot[order(da_plot$Nhood), , drop = FALSE]
+}
+nh_graph_pl <- plotNhoodGraphDA(pbmc_analysis_sce_milo, da_plot, layout="umap",alpha=0.05) 
+  
+umap_pl + nh_graph_pl +
+  patchwork::plot_layout(guides="collect")
+```
+
+
+
+```{r}
+
+head(da_results)
+
+```
+
+
+
+```{r}
+ggplot(da_results, aes(assigned_celltype_fraction)) + geom_histogram(bins=50)
+
+```
+
+
+
+
+
+
+
+```{r}
+design <- data.frame(colData(pbmc_analysis_sce_milo))[,c("sample_id", "carrier_status")]
+# one row per sample, named and ordered like the nhoodCounts columns (as in the chunk that builds the object)
+design <- distinct(design)
+rownames(design) <- design$sample_id
+design <- design[colnames(nhoodCounts(pbmc_analysis_sce_milo)), , drop = FALSE]
+# Neighbourhoods tested in the saved results (testNhoods(subset.nhoods = keep_ids)); reusing them keeps the
+# annotation aligned with da_results. Newer miloR's checkSeparation() also rejects a three-level condition
+# with five samples, which the version that made these results accepted.
+keep_ids <- sort(unique(da_results$Nhood))
+da_results <- annotateNhoods(pbmc_analysis_sce_milo, da.res=da_results, coldata_col = "carrier_status",subset.nhoods=keep_ids)
+da_results$assigned_celltype_new <- ifelse(da_results$assigned_celltype_fraction < 0.3, "Mixed", da_results$assigned_celltype)
+
+```
+
+
+
+```{r}
+plotDAbeeswarm(da_results, group.by = "assigned_celltype")
+plotDAbeeswarm(da_results, group.by = "assigned_celltype")
+
+```
+
+
+
+
+

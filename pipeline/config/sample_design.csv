@@ -1,0 +1,6 @@
+capture,hto,sample_id,family_member,relationship,timepoint,carrier_status,genotype,batch
+CAP1,,P1_preSCTx,Proband,proband,pre-SCTx,Proband,carrier,3
+CAP2,HTO_1_C0251,BROTHER,Brother,brother,not applicable,Carrier,carrier,1
+CAP2,HTO_2_C0252,MOTHER,Mother,mother,not applicable,Carrier,carrier,1
+CAP3,HTO_3_C0253,FATHER,Father,father,not applicable,Non-carrier,non-carrier,2
+CAP3,HTO_4_C0254,P1_postSCTx,Proband Post SC,proband,post-SCTx,Non-carrier,donor-derived,2
