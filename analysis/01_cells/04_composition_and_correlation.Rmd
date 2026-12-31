@@ -1,0 +1,524 @@
+---
+title: "1.4 Cell-type composition and sample correlation"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: true
+keep_tex: true
+latex_engine: xelatex
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+```
+
+
+
+\newpage
+This html handles the cohort demographics, clustering validation, cross-platform mapping concordance and pseudoblk sample correlations. 
+
+```{r, setup, include=TRUE}
+library(ggpubr)
+library(ggplot2)
+library(Seurat)
+library(EnsDb.Hsapiens.v86)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(tidyr)
+library(clusterProfiler)
+library(pheatmap)
+library(SeuratObject)
+#library(SeuratDisk)
+library(scCustomize)
+library(tidyverse)
+library(ggdendro)
+library(vegan)
+library(colorspace)
+library(cowplot)
+library(ggalluvial)
+library(msigdbr)
+library(ggrepel)
+library(dplyr)
+library(patchwork)
+library(ggExtra)
+library(rstatix)
+library(pheatmap)
+
+pal2 <- c(
+  "#1f78b4",   "#33a02c",  "#ff7f00",   "#6a3d9a",  "#e31a1c",  "#a6cee3",  "#b2df8a",  "#fdbf6f",  "#cab2d6",  "#fb9a99",  "#ffff99",  "#8dd3c7",  "#d9d9d9",  "#f781bf",  "#999999",  "#bc80bd",  "#ccebc5"   
+)
+
+pal3 <- c("#FC8B9F","#89B432","#645AA4","#F6E6BD", "#EE5A5A", "#315A7B", "#31573F", "#DE73CD",
+           "#81B9E5","#F7A5A7", "#801E1E", "#FF8B00", "#FFB300", "#FFDA00", "#A3D8E0" )
+annotation_col <- list(Sample = c(Carrier="#2179b4", 
+                                  `Non-carrier`="#cb78b1", 
+                                  Proband="#325840"),
+                       Celltype = c(`Pre-B-cells` = "#8ed2c6", 
+                                    `Natural-killer--cells` = "#fdbf6f", 
+                                    `Naive-CD4+-T-cells` = "#ee5b5b", 
+                                    `Classical-Monocytes` = "#36a047", 
+                                    `Memory-CD4+-T-cells` = "#6b3f98", 
+                                    `Naive-CD8+-T-cells` = "#b4d88b"))
+# Define core desired palette colors
+base_celltype_colors <- c(`B-cells` = "#2179b4", `NK-cells` = "#c83659", `CD4+-T-cells` = "#80b641", `Monocytes` = "#86d2de", `CD8+-T-cells` = "#dbb13a")
+annotation_col2 <- list(
+  Sample = c(Carrier="#2179b4", `Non-carrier`="#cb78b1", Proband="#325840"),
+  Celltype = base_celltype_colors
+)
+coolwarm_rev <- colorRampPalette(RColorBrewer::brewer.pal(n = 11, name = "RdBu"))(100)
+
+```
+
+Read in analysis object. The commented section is to make convert the seurat object into a python compatible matrix for importation into scanpy. 
+```{r, include=FALSE}
+mainloc <- paste0(PROJECT_DIR, "/")
+
+# 1) Flatten all list-columns to character
+flatten_lists_for_csv <- function(df) {
+  list_cols <- vapply(df, is.list, logical(1))
+  if (any(list_cols)) {
+    df[list_cols] <- lapply(df[list_cols], function(col) {
+      vapply(col, function(x) {
+        if (is.null(x)) return(NA_character_)
+        if (is.atomic(x)) return(paste(x, collapse = ";"))  # scalars/vectors
+        # nested list / data.frame → JSON
+        jsonlite::toJSON(x, auto_unbox = TRUE)
+      }, character(1))
+    })
+  }
+  # Drop heavy attributes that can carry lists (optional but helpful)
+  mostattributes(df) <- NULL
+  df
+}
+# save as a object to import into python #
+if (file.exists(paste0(mainloc,"files/pbmc_analysis.h5Seurat"))){
+  print("pbmc_analysis.h5Seurat exists")} else{
+    print("pbmc_analysis.h5Seurat exists")}
+  # pbmc_analysis[["RNA3"]] <- as(object = pbmc_analysis[["RNA"]], Class = "Assay")
+  # DefaultAssay(pbmc_analysis) <- "RNA3"
+  # pbmc_analysis[["RNA"]] <- NULL
+  # #drop infomation about variable gnees remove infomation
+  # # pbmc_analysis@assays[["RNA3"]]@meta.features <- data.frame(row.names = rownames(pbmc_analysis@assays[["RNA3"]]@meta.features))
+  # pbmc_analysis <- RenameAssays(object = pbmc_analysis, RNA3 = 'RNA')
+  # #remove highly variable genes analysis from pbmc_analysis
+  # VariableFeatures(pbmc_analysis) <- NULL
+  # #remove scale data
+  # pbmc_analysis[["RNA"]]$scale.data <- NULL
+  # 
+  # #
+  # # pbmc_analysis_diet <- DietSeurat(object = pbmc_analysis, layers=c("counts","data") , assays = "RNA", dimreducs =c('pca','tsne','umap'))
+  # 
+  # #Make sure that your assay matches your Seurat object. You might have to change your assay to "integrated" if you didn't integrate using harmony.
+  # 
+  # # # save
+  # SaveH5Seurat(pbmc_analysis,overwrite = T, filename = "pbmc_analysis.h5Seurat")
+  # Convert("pbmc_analysis.h5Seurat", overwrite = T,dest = "h5ad") }
+```
+
+```{r, include=TRUE}
+loc <- file.path(PROJECT_DIR, "results/pseudobulk/")
+figures_loc <- paste0(mainloc,"results/figures/")
+pbmc_analysis <- readRDS(file.path(PROJECT_DIR, "results/objects/03_pbmc_celltype_sctype.rds"))
+
+```
+
+## Baseline Sample-specific Frequencies
+Prior to checking individual expression transcriptional patterns, I wanted to check the number of cells per individual, and whether it is sufficient post-filtering.
+
+```{r}
+df_members <- as.data.frame(table(pbmc_analysis$family_member))
+colnames(df_members) <- c("Family Member Relation", "Total Retained Cells")
+
+knitr::kable(df_members, 
+             caption = "Absolute Distribution of High-Quality Single Cells across Family Cohorts", 
+             align = "cc")
+```
+
+## Global Low-Dimensional Embeddings
+The low-dimensional embedding coordinates are evaluated via a UMAP to assess global cluster structures. Cells are colored by their regularized ScType classification vectors to visualize macro-lineage isolation patterns before downstream cohort slicing.
+
+```{r, fig.width=12, fig.height=10, fig.align='center', out.width='95%'}
+plot <- DimPlot(pbmc_analysis, reduction = "umap", group.by = c("sctype_classification","family_member"),label=FALSE, cols = pal2, ncol=1, pt.size = 0.5) 
+plot
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+plot <- DimPlot(pbmc_analysis, reduction = "umap", group.by = c("blueprint_labels","family_member"),label=FALSE, cols = pal2, ncol=1, pt.size = 0.5) 
+plot
+```
+
+
+## Sample Specific Demographics and Hierarchical Clustering of Cell-type Dynamics
+
+To evaluate whether cellular compositions vary between healthy carriers, non-carriers, and the proband pre- and post-transplant, cell-type frequencies are converted into proportional profiles.
+
+Unsupervised hierarchical clustering using Ward’s minimum variance method (ward.D2) is applied across Euclidean distance profiles. This clustering determines if clinical states align with specific structural changes in cell types, or if technical sample configurations introduce confounding variations.
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+pbmc_analysis@meta.data %>%
+  group_by(family_member, blueprint_labels) %>%
+  summarise(n = n()) %>%
+  ggplot(aes(y = family_member, x = n, fill = blueprint_labels)) +
+  geom_bar(stat = "identity") +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+  labs(title = "Celltype composition of each individual", x = "Sample name", y = "Number of cells") 
+#save ggplot to figure_loc
+ggsave(paste0(figures_loc,"3_celltype_composition.pdf"))
+
+```
+
+
+
+
+### Proportional Composition via Blueprint Core Labels
+To determine whether cellular compositions vary between healthy carriers, non-carriers, and the proband across clinical time points (pre- and post-transplant), absolute cell frequencies are converted into proportional profiles.
+
+We apply unsupervised hierarchical clustering using Ward’s minimum variance method (ward.D2) on Euclidean distance matrices. This analysis reveals whether underlying clinical states drive systemic shifts in immune architecture, or if sample profiles cluster by technical batch effects.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+# Compute proportion profiles
+df_celltype <- pbmc_analysis@meta.data %>%
+  group_by(family_member, blueprint_labels) %>%
+  summarise(n = n(), .groups = 'drop') 
+
+df_celltype_pct <- df_celltype %>%
+  group_by(family_member) %>%
+  mutate(percentage = n / sum(n)) %>%
+  dplyr::select(-n) %>%
+  spread(blueprint_labels, percentage, fill = 0) %>%
+  arrange(family_member) %>% as.data.frame()
+
+rownames(df_celltype_pct) <- df_celltype_pct$family_member
+df_celltype_matrix <- df_celltype_pct %>% dplyr::select(-family_member)
+
+# Generate combined Dendro-Bar visual layout
+hc <- hclust(dist(df_celltype_matrix), method = "ward.D2")
+hc <- reorder(hc, wts = -as.matrix(df_celltype_matrix) %*% seq(ncol(df_celltype_matrix))^2)
+tree <- ggdendro::dendro_data(as.dendrogram(hc), type = "rectangle")
+
+p1 <- ggplot(ggdendro::segment(tree)) +
+  geom_segment(aes(x = y, y = x, xend = yend, yend = xend), lineend = "round", size = .4) +
+  scale_x_continuous(expand = expansion(add = c(0, .01))) +
+  scale_y_continuous(limits = .5 + c(0, nrow(df_celltype_matrix)), expand = c(0, 0)) +
+  theme_void()
+
+t_df <- df_celltype_matrix[hc$labels[hc$order], ]
+t2 <- data.frame(V1 = rownames(t_df)[row(t_df)], V2 = colnames(t_df)[col(t_df)], V3 = unname(do.call(c, t_df)))
+lab <- round(100 * t2$V3)
+lab[lab == 0] <- ""
+
+p2 <- ggplot(t2, aes(x = factor(V1, level = rownames(t_df)), y = V3, fill = V2)) +
+  geom_bar(stat = "identity", width = 1, position = position_fill(reverse = TRUE)) +
+  geom_text(aes(label = lab), position = position_stack(vjust = .5, reverse = TRUE), size = 3) +
+  coord_flip() + scale_x_discrete(expand = c(0, 0)) + scale_y_continuous(expand = c(0, 0)) +
+  scale_fill_manual(values = pal2, name = "Blueprint Identity") +
+  theme_minimal() + theme(axis.text.y = element_text(color = "black", size = 10), axis.text.x = element_blank(), axis.ticks = element_blank(), axis.title = element_blank(), panel.grid = element_blank())
+
+cowplot::plot_grid(p2, p1, rel_widths = c(1, .3), align = "h")
+ggsave(paste0(figures_loc,"3_celltype_composition_blueprint.pdf"), width = 8, height = 5)
+```
+
+The underlying percentage composition matrix for Blueprint classifications across all family groups is compiled below:
+```{r}
+knitr::kable(df_celltype_matrix, 
+             caption = "Blueprint Cell-Type Proportional Frequency Matrix by Family Member", 
+             digits = 4, align = "c")
+```
+
+
+### Proportional Composition via ScType Refined Labels
+The same analytical approach is applied below using the refined ScType classification coordinates to evaluate high-resolution sub-lineage changes.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+df_celltype_sc <- pbmc_analysis@meta.data %>%
+  group_by(family_member, sctype_classification) %>%
+  summarise(n = n(), .groups = 'drop') 
+
+df_celltype_sc_pct <- df_celltype_sc %>%
+  group_by(family_member) %>%
+  mutate(percentage = n / sum(n)) %>%
+  dplyr::select(-n) %>%
+  spread(sctype_classification, percentage, fill = 0) %>%
+  arrange(family_member) %>% as.data.frame()
+
+rownames(df_celltype_sc_pct) <- df_celltype_sc_pct$family_member
+df_celltype_sc_matrix <- df_celltype_sc_pct %>% dplyr::select(-family_member)
+
+hc_sc <- hclust(dist(df_celltype_sc_matrix), method = "ward.D2")
+hc_sc <- reorder(hc_sc, wts = -as.matrix(df_celltype_sc_matrix) %*% seq(ncol(df_celltype_sc_matrix))^2)
+tree_sc <- ggdendro::dendro_data(as.dendrogram(hc_sc), type = "rectangle")
+
+p1_sc <- ggplot(ggdendro::segment(tree_sc)) +
+  geom_segment(aes(x = y, y = x, xend = yend, yend = xend), lineend = "round", size = .4) +
+  scale_x_continuous(expand = expansion(add = c(0, .01))) +
+  scale_y_continuous(limits = .5 + c(0, nrow(df_celltype_sc_matrix)), expand = c(0, 0)) +
+  theme_void()
+
+t_df_sc <- df_celltype_sc_matrix[hc_sc$labels[hc_sc$order], ]
+t2_sc <- data.frame(V1 = rownames(t_df_sc)[row(t_df_sc)], V2 = colnames(t_df_sc)[col(t_df_sc)], V3 = unname(do.call(c, t_df_sc)))
+lab_sc <- round(100 * t2_sc$V3)
+lab_sc[lab_sc == 0] <- ""
+
+p2_sc <- ggplot(t2_sc, aes(x = factor(V1, level = rownames(t_df_sc)), y = V3, fill = V2)) +
+  geom_bar(stat = "identity", width = 1, position = position_fill(reverse = TRUE)) +
+  geom_text(aes(label = lab_sc), position = position_stack(vjust = .5, reverse = TRUE), size = 3) +
+  coord_flip() + scale_x_discrete(expand = c(0, 0)) + scale_y_continuous(expand = c(0, 0)) +
+  scale_fill_manual(values = pal3, name = "ScType Identity") +
+  theme_minimal() + theme(axis.text.y = element_text(color = "black", size = 10), axis.text.x = element_blank(), axis.ticks = element_blank(), axis.title = element_blank(), panel.grid = element_blank())
+
+cowplot::plot_grid(p2_sc, p1_sc, rel_widths = c(1, .3), align = "h")
+```
+
+
+The underlying percentage composition matrix for ScType classifications across all family groups is compiled below:
+```{r}
+knitr::kable(df_celltype_sc_matrix, 
+             caption = "ScType Fine-Grained Cell-Type Proportional Frequency Matrix by Family Member", 
+             digits = 4, align = "c")
+```
+
+
+## Inter-Platform Taxonomy Concordance
+To direct track how consistently identities are assigned between the two annotation methods, I mapped the alignment metrics across different cell-level resolutions. This validation step uses alluvial flows to identify stable lineaging patterns versus areas of parsing variance across fine-grained sub-types.
+
+```{r}
+sctype_classification_equivalent <- pbmc_analysis@meta.data$blueprintfine_labels
+blueprint_labels_equivalent <- pbmc_analysis@meta.data$blueprint_labels
+
+combine <- data.frame(blueprint=blueprint_labels_equivalent, sctype=sctype_classification_equivalent) 
+combine <- combine %>% group_by(sctype, blueprint) %>% summarise(n = n(), .groups = 'drop') %>% filter(n > 1000)
+
+ggplot(data = combine, aes(axis1 = blueprint, axis2 = sctype, y = n)) +
+  geom_alluvium(aes(fill = n), color="darkgrey", alpha=0.7) +
+  geom_stratum(fill="white") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size=2.5) +
+  scale_x_discrete(limits = c("Core Blueprint Layer", "Fine Blueprint Layer"), expand = c(0.15, 0.05)) +
+  theme_void() + theme(legend.position = "none")
+```
+
+
+### Concordance across Fine Blueprint vs Core Taxonomy Layers
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+Idents(pbmc_analysis) <- "blueprint_labels"
+pbmc_analysis_tcells <- subset(pbmc_analysis, idents = c("CD4+ T-cells","CD8+ T-cells","B-cells"))
+Idents(pbmc_analysis_tcells) <- "sctype_classification"
+
+pbmc_analysis_tcells <- subset(pbmc_analysis_tcells, idents = c("Naive CD4+ T cells","Memory CD4+ T cells","Naive CD8+ T cells","CD8+ NKT-like cells","Platelets"))
+
+sctype_classification_equivalent <- pbmc_analysis_tcells@meta.data$sctype_classification
+blueprint_labels_equivalent <- pbmc_analysis_tcells@meta.data$blueprint_labels
+
+combine <- data.frame(blueprint=blueprint_labels_equivalent, sctype=sctype_classification_equivalent) 
+combine <- combine %>% group_by(sctype, blueprint) %>% summarise(n = n(), .groups = 'drop')
+
+# FIXED: Replaced default limits layout values
+ggplot(data = combine, aes(axis1 = blueprint, axis2 = sctype, y = n)) +
+  geom_alluvium(aes(fill = sctype), alpha=0.7) +
+  geom_stratum(fill="white") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size=2.5) +
+  scale_x_discrete(limits = c("Blueprint Taxonomy Reference", "ScType Output Labels"), expand = c(0.15, 0.05)) +
+  theme_void() + theme(legend.position = "none")
+```
+
+
+
+
+### Filtering Concordance and Overlaps for T-Cell Compartments
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#Filter for only the T-cells then find the markers using the groups of blueprint_labels_fine
+Idents(pbmc_analysis) <- "blueprint_labels"
+
+pbmc_analysis_tcells <- subset(pbmc_analysis, idents = c("CD4+ T-cells","CD8+ T-cells","B-cells"))
+Idents(pbmc_analysis_tcells) <- "sctype_classification"
+
+pbmc_analysis_tcells <- subset(pbmc_analysis_tcells, idents = c("Naive CD4+ T cells","Memory CD4+ T cells","Memory CD4+ T cells","Naive CD8+ T cells","CD8+ NKT-like cells","Platelets" ))
+#get sctype_classification and map all CD8+ CD+ NK killer cells Tregs Naive B-cells
+#get sctype_classification grep B cell then assign as "B-cells"
+sctype_classification_equivalent <- pbmc_analysis_tcells@meta.data$sctype_classification
+blueprint_labels_equivalent <- pbmc_analysis_tcells@meta.data$blueprint_labels
+table(sctype_classification_equivalent)
+table(blueprint_labels_equivalent)
+#cbind 
+combine <- data.frame(blueprint=blueprint_labels_equivalent,sctype=sctype_classification_equivalent) 
+#get frequency of each combination
+combine <- combine %>% group_by(sctype, blueprint) %>% summarise(n = n()) %>% arrange(desc(n)) %>% ungroup()
+
+ggplot(data = combine,
+       aes(axis1 = blueprint, axis2 = sctype, y = n)) +
+  geom_alluvium(aes(fill = n)) +
+  geom_stratum() +
+  geom_text(stat = "stratum",
+            aes(label = after_stat(stratum))) +
+  scale_x_discrete(limits = c("Survey", "Response"),
+                   expand = c(0.15, 0.05)) +
+  theme_void()
+```
+
+
+### Lineage Subsetting Filters (High-Abundance Cellular Shifts > 600 Cells)
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#Filter for only the T-cells then find the markers using the groups of blueprint_labels_fine
+#remove celltypes below 100 cells
+#check the number of cells pbmc_analysis
+num_cells <- 600
+select_groups <- names(table(pbmc_analysis@meta.data$sctype_classification)[table(pbmc_analysis@meta.data$sctype_classification) > num_cells])
+Idents(pbmc_analysis) <- "sctype_classification"
+pbmc_analysis_filt <- subset(pbmc_analysis, idents = select_groups)
+#repeat with blueprint_labels
+Idents(pbmc_analysis_filt) <- "blueprint_labels"
+#check the number of cells pbmc_analysis
+select_groups <- names(table(pbmc_analysis@meta.data$blueprint_labels)[table(pbmc_analysis@meta.data$blueprint_labels) > num_cells])
+pbmc_analysis_filt <- subset(pbmc_analysis_filt, idents = select_groups)
+
+#get sctype_classification and map all CD8+ CD+ NK killer cells Tregs Naive B-cells
+#get sctype_classification grep B cell then assign as "B-cells"
+sctype_classification_equivalent <- pbmc_analysis_filt@meta.data$sctype_classification
+blueprint_labels_equivalent <- pbmc_analysis_filt@meta.data$blueprint_labels
+table(sctype_classification_equivalent)
+table(blueprint_labels_equivalent)
+#cbind 
+combine <- data.frame(blueprint=blueprint_labels_equivalent,sctype=sctype_classification_equivalent) 
+#get frequency of each combination
+combine <- combine %>% group_by(sctype, blueprint) %>% summarise(n = n()) %>% arrange(desc(n)) %>% ungroup()
+
+ggplot(data = combine,
+       aes(axis1 = blueprint, axis2 = sctype, y = n)) +
+  geom_alluvium(aes(fill = n)) +
+  geom_stratum() +
+  geom_text(stat = "stratum",
+            aes(label = after_stat(stratum))) +
+  scale_x_discrete(limits = c("Survey", "Response"),
+                   expand = c(0.15, 0.05)) +
+  theme_void()
+```
+
+
+## Multimodal Patient-Level Pseudobulk Correlations
+Finally, individual single-cell transcript profiles are aggregated into patient-level pseudobulk vectors using AggregateExpression. This aggregation verifies that global expression correlations accurately reflect carrier status and cell-type differences rather than single-cell technical dropout noise.
+
+### Pearson Correlations across Fine-Grained ScType Phenotypes
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+pbmc_analysis_filt$sctype_classification_rep <- str_replace_all(pbmc_analysis_filt$sctype_classification, fixed(" "), "_")
+pbmc_analysis_filt$sctype_classification_rep <- str_replace(pbmc_analysis_filt$sctype_classification_rep, "-", "_")
+
+df_celltype_tmp <- pbmc_analysis_filt@meta.data %>%
+  group_by(family_member, sctype_classification_rep) %>%
+  summarise(n = n(), .groups = 'drop') %>%
+  group_by(family_member) %>%
+  mutate(percentage = n/sum(n)) %>% dplyr::select(-n) %>%
+  spread(sctype_classification_rep, percentage, fill = 0) %>% as.data.frame()
+
+rownames(df_celltype_tmp) <- df_celltype_tmp$family_member
+df_celltype_tmp <- df_celltype_tmp %>% dplyr::select(-family_member)
+
+pbmc_analysis_filt$sctype_classification_carrier <- paste0(pbmc_analysis_filt$sctype_classification_rep, "-", pbmc_analysis_filt$carrier_status)
+sig_prop_celltype <- colnames(df_celltype_tmp)[colMeans(df_celltype_tmp) > 0.07]
+
+pooled_sub <- subset(pbmc_analysis_filt, subset = sctype_classification_rep %in% sig_prop_celltype)
+
+pseudobulk_matrix <- AggregateExpression(pooled_sub, group.by = 'sctype_classification_carrier', verbose = FALSE)$RNA
+cor_matrix <- cor(as.matrix(pseudobulk_matrix), method = "pearson")
+
+celltype <- sub("-(Carrier|Non-carrier|Proband)$", "", colnames(cor_matrix))
+sample_id <- sub("^(.*)-(Carrier|Non-carrier|Proband)$", "\\2", colnames(cor_matrix))
+labels_df <- data.frame(Sample = sample_id, Celltype = celltype, row.names = colnames(cor_matrix))
+
+
+pheatmap(cor_matrix, annotation_col = labels_df, annotation_row = labels_df, annotation_colors = annotation_col,
+         cluster_rows = TRUE, cluster_cols = TRUE, show_rownames = FALSE, show_colnames = FALSE, display_numbers = FALSE,
+         main = "Global Pseudo-bulk Profile Inter-correlations (ScType)")
+
+```
+
+### Kendall Tau Correlations across Core Blueprint Lineages using Highly Variable Features
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+pbmc_analysis_filt$assigned_celltype_rep <- str_replace_all(pbmc_analysis_filt$blueprint_labels, fixed(" "), "_")
+pbmc_analysis_filt$assigned_celltype_rep <- str_replace_all(pbmc_analysis_filt$assigned_celltype_rep, "-", "_")
+
+df_celltype_tmp2 <- pbmc_analysis_filt@meta.data %>%
+  group_by(family_member, assigned_celltype_rep) %>%
+  summarise(n = n(), .groups = 'drop') %>%
+  group_by(family_member) %>%
+  mutate(percentage = n/sum(n)) %>% dplyr::select(-n) %>%
+  spread(assigned_celltype_rep, percentage, fill = 0) %>% as.data.frame()
+
+rownames(df_celltype_tmp2) <- df_celltype_tmp2$family_member
+df_celltype_tmp2 <- df_celltype_tmp2 %>% dplyr::select(-family_member)
+
+pbmc_analysis_filt$assigned_celltype_rep_carrier <- paste0(pbmc_analysis_filt$assigned_celltype_rep, "-", pbmc_analysis_filt$carrier_status)
+sig_prop_celltype2 <- colnames(df_celltype_tmp2)[colMeans(df_celltype_tmp2) > 0.07]
+
+pooled_sub2 <- subset(pbmc_analysis_filt, subset = assigned_celltype_rep %in% sig_prop_celltype2)
+
+hvf <- unique(pooled_sub2@assays$RNA@meta.data$var.features[pooled_sub2@assays$RNA@meta.data$var.features.rank < 1000])
+hvf <- hvf[!is.na(hvf)]
+
+pseudobulk_matrix_hvg <- AggregateExpression(pooled_sub2, group.by = 'assigned_celltype_rep_carrier', features = hvf, verbose = FALSE)$RNA
+cor_matrix_hvg <- cor(as.matrix(pseudobulk_matrix_hvg), method = "kendall")
+
+
+celltype2 <- sub("-(Carrier|Non-carrier|Proband)$", "", colnames(cor_matrix_hvg))
+sample_name2 <- sub("^(.*)-(Carrier|Non-carrier|Proband)$", "\\2", colnames(cor_matrix_hvg))
+
+labels_df2 <- data.frame(Sample = sample_name2, Celltype = celltype2, row.names = colnames(cor_matrix_hvg))
+
+# Force to character vectors to drop hidden, empty factor levels
+labels_df2$Sample <- as.character(labels_df2$Sample)
+labels_df2$Celltype <- as.character(labels_df2$Celltype)
+
+
+unique_observed_types <- unique(labels_df2$Celltype)
+missing_types <- setdiff(unique_observed_types, names(base_celltype_colors))
+
+if (length(missing_types) > 0) {
+  message("Found unexpected cell type labels in data: ", paste(missing_types, collapse=", "))
+  # Dynamically generate unique complementary hex colors for the unexpected types
+  extra_colors <- setNames(colorspace::rainbow_hcl(length(missing_types)), missing_types)
+  base_celltype_colors <- c(base_celltype_colors, extra_colors)
+}
+
+
+
+
+pheatmap(cor_matrix_hvg, annotation_col = labels_df2, annotation_row = labels_df2, annotation_colors = annotation_col2,
+         cluster_rows = TRUE, cluster_cols = TRUE, show_rownames = FALSE, show_colnames = FALSE, display_numbers = FALSE,
+         color = coolwarm_rev, fontsize = 12, main = "Highly Variable Element Correlation Matrices (Blueprint Core)")
+```
+
+
+
+```{r, include=FALSE}
+#save it 
+# Later notebooks (5, 6, 7, 9, 14, 17) group cells by `assigned_celltype`: the final Blueprint cell type,
+# i.e. the smoothed labels shown in Fig. 2A (identical to blueprint_labels).
+if (!"assigned_celltype" %in% colnames(pbmc_analysis_filt@meta.data))
+  pbmc_analysis_filt$assigned_celltype <- pbmc_analysis_filt$blueprint_labels
+saveRDS(pbmc_analysis_filt, file.path(PROJECT_DIR, "results/objects/04_pbmc_celltype_analysis.rds"))
+
+
+```
+
+
+
+
+
+
+
+
+
+
+

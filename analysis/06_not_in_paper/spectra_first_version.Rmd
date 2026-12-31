@@ -1,0 +1,677 @@
+---
+title: "Not in paper: first version of the Spectra plots"
+output: html_notebook
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+```
+
+
+```{r, setup, include=FALSE}
+library(ggpubr)
+library(ggplot2)
+# ---- packages ----
+library(tidyverse)
+library(ggpubr)   # for theme_pubr()
+library(Seurat)
+library(EnsDb.Hsapiens.v86)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(tidyr)
+library(RColorBrewer)
+library(clusterProfiler)
+library(pheatmap)
+library(SeuratObject)
+#library(SeuratDisk)
+library(tidyverse)
+library(ggdendro)
+library(vegan)
+library(colorspace)
+library(cowplot)
+#library(scater)
+#library(broom)
+library(ordinal)
+library(limma)
+
+```
+
+
+```{r}
+figures_loc <- file.path(PROJECT_DIR, "results/figures/")
+pbmc_analysis <- readRDS(file.path(PROJECT_DIR, "results/objects/03_pbmc_celltype_sctype.rds"))
+# assigned_celltype = the final Blueprint cell type (the smoothed labels of Fig. 2A), identical to blueprint_labels
+if (!"assigned_celltype" %in% colnames(pbmc_analysis@meta.data)) pbmc_analysis$assigned_celltype <- pbmc_analysis$blueprint_labels
+#rea din the spectra csv
+spectra_csv <- file.path(PROJECT_DIR, "files/r_analysis/dataframe_spectra.csv")
+meta_cols <- c("orig.ident", "sample_id", "family_member",
+               "carrier_status", "assigned_celltype", "seurat_clusters")
+
+
+spectra <- read.csv(spectra_csv, row.names = 1)
+spectra_columns <- colnames(spectra)
+#make new column names by spliting the column names by .X. and taking the second and third element and splicing them together with .
+colnames(spectra) <- sapply(strsplit(colnames(spectra), ".X."), function(x) paste(x[2], x[3], sep = "."))
+#drop colums with number at the end
+spectra <- spectra[, !grepl("\\d+$", colnames(spectra))]
+#drop columns with numbers at the end
+spectra <- spectra[, !grepl("\\d+$", colnames(spectra))]
+spectra_columns <- colnames(spectra)
+
+   
+#get the metadata and merge the two for spectradf
+metadata <- pbmc_analysis@meta.data %>%
+  as.data.frame()
+spectra <- merge(spectra, metadata, by = "row.names")
+#P1_preSCTx Severe P1_postSCTx None P1_preSCTx FATHER None MOTHER Moderate BROTHER Moderate
+spectra$disease_presentation <- ifelse(spectra$sample_id == "P1_preSCTx", "Severe", ifelse(spectra$sample_id == "P1_postSCTx", "None", ifelse(spectra$sample_id == "P1_preSCTx", "FATHER", ifelse(spectra$sample_id == "MOTHER", "Moderate", ifelse(spectra$sample_id == "BROTHER", "Moderate", "None")))))
+spectra$disease_presentation <- factor(spectra$disease_presentation, levels=c("None", "Moderate", "Severe"))
+
+
+```
+
+
+
+
+
+
+
+
+
+subset just carrier_status=="Proband". group by blueprint_labels and sample_id get the mean per group for all spectra_columns. Find the top 10 spectra column with largest standard deviation 
+
+```{r}
+spectra_proband <- spectra %>%
+  filter(carrier_status == "Proband")
+spectra_proband_grouped <- spectra_proband %>%
+  dplyr::select(blueprint_labels, sample_id, spectra_columns) %>%
+  group_by(blueprint_labels, sample_id) %>%
+  summarise_all(mean) %>% ungroup()
+```
+
+
+Need a paired boxplot e.g. for each CD8+ cell, plot the top 10 spectra columns with the largest standard deviation. 
+```{r,warning=FALSE}
+filter_celltype <- "CD8+ T-cells"
+
+#just plot the carrier status == "Proband"
+spectra_subset <- spectra_proband %>%
+  filter(blueprint_labels == filter_celltype) %>% 
+  dplyr::select(sample_id, disease_presentation, spectra_columns)
+spectra_subset_enrichment <- spectra %>%
+    filter(blueprint_labels == filter_celltype) %>% 
+    dplyr::select(sample_id,disease_presentation,spectra_columns) 
+  #get the top five spectra columns with the largest standard deviation
+  spectra_subset_enrichment %>%
+    group_by(disease_presentation) %>%
+    summarise_all(mean) %>% ungroup() %>%
+    dplyr::select(spectra_columns) %>%
+    summarise_all(sd) %>% #filter for all variables that starts with global.all
+    gather(key = "variable", value = "value") %>%
+    arrange(desc(value)) %>% #filter out anything that ends with .X.number
+      filter(grepl("^CD8", variable)) %>%
+    pull(variable) -> top_10
+  #reorder top10 based on the median of severe
+  spectra_subset_enrichment %>%
+    filter(disease_presentation == "Severe") %>%
+    dplyr::select(top_10) %>%
+    summarise_all(median) %>%
+    gather(key = "variable", value = "value") %>%
+    arrange(desc(value)) %>%
+    pull(variable) -> top10_ordered
+  
+ 
+  #plot violinplot of proband vs others for the top 10 spectra columns with largest standard deviation
+  p_data <- spectra_subset_enrichment %>% dplyr::select(disease_presentation, top10_ordered) %>%
+    # filter(disease_presentation %in% c("None",  "Severe")) %>%
+    gather(key = "variable", value = "value", -disease_presentation) %>% #sort by the mean value per variable
+    mutate(logspecta=-log2(value) ) #create a log spectra score
+    
+p_data2 <- p_data %>% filter(variable %in% top_10)
+
+# compute p-values within each variable
+cmp <- list(c("None","Moderate"), c("None","Severe"), c("Moderate","Severe"))
+pv <- compare_means(
+  logspecta ~ disease_presentation,
+  group.by = "variable",
+  data = p_data2,
+  method = "wilcox.test",  # or "t.test"
+  ref.group = NULL,
+  p.adjust.method = "BH"
+)
+
+# Build positions for stat_pvalue_manual (one row per comparison)
+# ggpubr::get_y_position can help, but here’s a quick manual spacing:
+pv_pos <- pv %>%
+  arrange(variable, group1, group2) %>%
+  group_by(variable) %>%
+  mutate(y.position = max(p_data2$logspecta[dplyr::cur_data_all()$variable == unique(variable)]) +
+                      row_number() * 0.1 * diff(range(p_data2$logspecta))) %>%
+  ungroup() %>%
+  mutate(xmin = variable, xmax = variable, label = ifelse(p < 0.001, "***",
+                 ifelse(p < 0.01, "**", ifelse(p < 0.05, "*", "ns"))))
+
+a <- ggboxplot(
+  p_data2,
+  x = "variable", y = "logspecta",
+  color = "disease_presentation", rotate = TRUE, 
+) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.line = element_line(colour = "black")
+  ) +
+  labs(
+    title = paste0("Violin plot showing ", filter_celltype, " -Log2 Spectra Score"),
+    x = "Disease Presentation", y = "-Log2 Spectra Score"
+  ) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5)) +
+  scale_color_manual(values = c("#81B9E5","#F7A5A7","#801E1E","#E55352",
+                                "#F37374","#0F4B82","#5A9BD3","#3E7BBF")) +
+  stat_pvalue_manual(
+    pv_pos,
+    xmin = "xmin", xmax = "xmax", y.position = "y.position", label = "label",
+    tip.length = 0.01
+  )
+write.csv(pv_pos,file.path(PROJECT_DIR, "files/r_analysis/pv_pos_CD8.csv"), row.names = FALSE)
+a
+```
+
+```{r,warning=FALSE}
+filter_celltype <- "NK cells"
+
+#just plot the carrier status == "Proband"
+spectra_subset <- spectra_proband %>%
+  filter(blueprint_labels == filter_celltype) %>% 
+  dplyr::select(sample_id, disease_presentation, spectra_columns)
+spectra_subset_enrichment <- spectra %>%
+    filter(blueprint_labels == filter_celltype) %>% 
+    dplyr::select(sample_id,disease_presentation,spectra_columns) 
+  #get the top five spectra columns with the largest standard deviation
+  spectra_subset_enrichment %>%
+    group_by(disease_presentation) %>%
+    summarise_all(mean) %>% ungroup() %>%
+    dplyr::select(spectra_columns) %>%
+    summarise_all(sd) %>% #filter for all variables that starts with global.all
+    gather(key = "variable", value = "value") %>%
+    arrange(desc(value)) %>% #filter out anything that ends with .X.number
+      filter(grepl("^NK", variable)) %>%
+    pull(variable) -> top_10
+  #reorder top10 based on the median of severe
+  spectra_subset_enrichment %>%
+    filter(disease_presentation == "Severe") %>%
+    dplyr::select(top_10) %>%
+    summarise_all(median) %>%
+    gather(key = "variable", value = "value") %>%
+    arrange(desc(value)) %>%
+    pull(variable) -> top10_ordered
+  
+ 
+  #plot violinplot of proband vs others for the top 10 spectra columns with largest standard deviation
+  p_data <- spectra_subset_enrichment %>% dplyr::select(disease_presentation, top10_ordered) %>%
+    # filter(disease_presentation %in% c("None",  "Severe")) %>%
+    gather(key = "variable", value = "value", -disease_presentation) %>% #sort by the mean value per variable
+    mutate(logspecta=-log2(value) ) #create a log spectra score
+    
+p_data2 <- p_data %>% filter(variable %in% top_10)
+
+# compute p-values within each variable
+cmp <- list(c("None","Moderate"), c("None","Severe"), c("Moderate","Severe"))
+pv <- compare_means(
+  logspecta ~ disease_presentation,
+  group.by = "variable",
+  data = p_data2,
+  method = "wilcox.test",  # or "t.test"
+  ref.group = NULL,
+  p.adjust.method = "BH"
+)
+
+# Build positions for stat_pvalue_manual (one row per comparison)
+# ggpubr::get_y_position can help, but here’s a quick manual spacing:
+pv_pos <- pv %>%
+  arrange(variable, group1, group2) %>%
+  group_by(variable) %>%
+  mutate(y.position = max(p_data2$logspecta[dplyr::cur_data_all()$variable == unique(variable)]) +
+                      row_number() * 0.1 * diff(range(p_data2$logspecta))) %>%
+  ungroup() %>%
+  mutate(xmin = variable, xmax = variable, label = ifelse(p < 0.001, "***",
+                 ifelse(p < 0.01, "**", ifelse(p < 0.05, "*", "ns"))))
+
+a <- ggboxplot(
+  p_data2,
+  x = "variable", y = "logspecta",
+  color = "disease_presentation", rotate = TRUE, 
+) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.line = element_line(colour = "black")
+  ) +
+  labs(
+    title = paste0("Violin plot showing ", filter_celltype, " -Log2 Spectra Score"),
+    x = "Disease Presentation", y = "-Log2 Spectra Score"
+  ) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5)) +
+  scale_color_manual(values = c("#81B9E5","#F7A5A7","#801E1E","#E55352",
+                                "#F37374","#0F4B82","#5A9BD3","#3E7BBF")) +
+  stat_pvalue_manual(
+    pv_pos,
+    xmin = "xmin", xmax = "xmax", y.position = "y.position", label = "label",
+    tip.length = 0.01
+  )
+write.csv(pv_pos,file.path(PROJECT_DIR, "files/r_analysis/pv_pos_nk.csv"), row.names = FALSE)
+
+```
+
+```{r,warning=FALSE}
+filter_celltype <- "Monocytes"
+
+#just plot the carrier status == "Proband"
+spectra_subset <- spectra_proband %>%
+  filter(blueprint_labels == filter_celltype) %>% 
+  dplyr::select(sample_id, disease_presentation, spectra_columns)
+spectra_subset_enrichment <- spectra %>%
+    filter(blueprint_labels == filter_celltype) %>% 
+    dplyr::select(sample_id,disease_presentation,spectra_columns) 
+  #get the top five spectra columns with the largest standard deviation
+  spectra_subset_enrichment %>%
+    group_by(disease_presentation) %>%
+    summarise_all(mean) %>% ungroup() %>%
+    dplyr::select(spectra_columns) %>%
+    summarise_all(sd) %>% #filter for all variables that starts with global.all
+    gather(key = "variable", value = "value") %>%
+    arrange(desc(value)) %>% #filter out anything that ends with .X.number
+      filter(grepl("^mono", variable)) %>%
+    pull(variable) -> top_10
+  #reorder top10 based on the median of severe
+  spectra_subset_enrichment %>%
+    filter(disease_presentation == "Severe") %>%
+    dplyr::select(top_10) %>%
+    summarise_all(median) %>%
+    gather(key = "variable", value = "value") %>%
+    arrange(desc(value)) %>%
+    pull(variable) -> top10_ordered
+  
+ 
+  #plot violinplot of proband vs others for the top 10 spectra columns with largest standard deviation
+  p_data <- spectra_subset_enrichment %>% dplyr::select(disease_presentation, top10_ordered) %>%
+    # filter(disease_presentation %in% c("None",  "Severe")) %>%
+    gather(key = "variable", value = "value", -disease_presentation) %>% #sort by the mean value per variable
+    mutate(logspecta=-log2(value) ) #create a log spectra score
+    
+p_data2 <- p_data %>% filter(variable %in% top_10)
+
+# compute p-values within each variable
+cmp <- list(c("None","Moderate"), c("None","Severe"), c("Moderate","Severe"))
+pv <- compare_means(
+  logspecta ~ disease_presentation,
+  group.by = "variable",
+  data = p_data2,
+  method = "wilcox.test",  # or "t.test"
+  ref.group = NULL,
+  p.adjust.method = "BH"
+)
+
+# Build positions for stat_pvalue_manual (one row per comparison)
+# ggpubr::get_y_position can help, but here’s a quick manual spacing:
+pv_pos <- pv %>%
+  arrange(variable, group1, group2) %>%
+  group_by(variable) %>%
+  mutate(y.position = max(p_data2$logspecta[dplyr::cur_data_all()$variable == unique(variable)]) +
+                      row_number() * 0.1 * diff(range(p_data2$logspecta))) %>%
+  ungroup() %>%
+  mutate(xmin = variable, xmax = variable, label = ifelse(p < 0.001, "***",
+                 ifelse(p < 0.01, "**", ifelse(p < 0.05, "*", "ns"))))
+
+a <- ggboxplot(
+  p_data2,
+  x = "variable", y = "logspecta",
+  color = "disease_presentation", rotate = TRUE, 
+) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.line = element_line(colour = "black")
+  ) +
+  labs(
+    title = paste0("Violin plot showing ", filter_celltype, " -Log2 Spectra Score"),
+    x = "Disease Presentation", y = "-Log2 Spectra Score"
+  ) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5)) +
+  scale_color_manual(values = c("#81B9E5","#F7A5A7","#801E1E","#E55352",
+                                "#F37374","#0F4B82","#5A9BD3","#3E7BBF")) +
+  stat_pvalue_manual(
+    pv_pos,
+    xmin = "xmin", xmax = "xmax", y.position = "y.position", label = "label",
+    tip.length = 0.01
+  )
+write.csv(pv_pos,file.path(PROJECT_DIR, "files/r_analysis/pv_pos_mono.csv"), row.names = FALSE)
+```
+
+
+
+```{r,warning=FALSE}
+for ( filter_celltype in unique(spectra_proband$blueprint_labels)){
+  spectra_subset_enrichment <- spectra %>%
+    filter(blueprint_labels == filter_celltype) %>% 
+    dplyr::select(sample_id,disease_presentation,spectra_columns) 
+  #get the top five spectra columns with the largest standard deviation
+  spectra_subset_enrichment %>%
+    group_by(disease_presentation) %>%
+    summarise_all(mean) %>% ungroup() %>%
+    dplyr::select(spectra_columns) %>%
+    summarise_all(sd) %>%
+    gather(key = "variable", value = "value") %>%
+    arrange(desc(value)) %>% #filter out anything that ends with .X.number
+    head(5) %>%
+    pull(variable) -> top_10
+  #reorder top10 based on the median of severe
+  spectra_subset_enrichment %>%
+    filter(disease_presentation == "Severe") %>%
+    dplyr::select(top_10) %>%
+    summarise_all(median) %>%
+    gather(key = "variable", value = "value") %>%
+    arrange(desc(value)) %>%
+    pull(variable) -> top10_ordered
+  
+  #plot violinplot of proband vs others for the top 10 spectra columns with largest standard deviation
+  p_data <- spectra_subset_enrichment %>% dplyr::select(disease_presentation, top10_ordered) %>%
+    # filter(disease_presentation %in% c("None",  "Severe")) %>%
+    gather(key = "variable", value = "value", -disease_presentation) %>% #sort by the mean value per variable
+    mutate(logspecta=-log2(value) ) #create a log spectra score
+    
+  p <- ggboxplot(p_data, x="variable" ,y = "logspecta", color = "disease_presentation", rotate=TRUE) + #flip axis
+    theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(), axis.line = element_line(colour = "black")) +
+    labs(title = paste0("Violin plot showing ",filter_celltype," -Log2 Spectra Score"), x = "Disease Presentation", y = "-Log2 Spectra Score") + #rotate xlab
+    theme(axis.text.x = element_text(angle = 90)) +
+    scale_color_manual(values = c( "#81B9E5","#F7A5A7", "#801E1E", "#E55352", "#F37374", "#0F4B82", "#5A9BD3",  "#3E7BBF"))  
+  # + stat_compare_means( comparisons=list(c(c(top_10[1],"None"),c(top_10[1],"Severe")),c(c(top_10[2],"None"),c(top_10[2],"Severe"))))
+  #save the plot
+   ggsave(paste0(figures_loc, "5_",filter_celltype,"_spectra_top5.pdf"), plot = p, device = "pdf", width = 10, height = 10, units = "in", dpi = 300)
+}
+```
+
+
+```{r}
+#plot ggboxplot for the top 10 spectra columns with largest standard deviation
+for (celltype in unique(spectra_proband$blueprint_labels)){
+  top_10 <- spectra_proband_grouped %>%
+  filter(blueprint_labels==celltype) %>% 
+  dplyr::select(spectra_columns) %>%
+  summarise_all(sd) %>%
+  gather(key = "variable", value = "value") %>%
+  arrange(desc(value)) %>%
+  head(20) %>%
+  pull(variable)
+  
+ a <- spectra_proband %>% dplyr::select(sample_id, blueprint_labels, top_10) %>%
+  filter(blueprint_labels==celltype) %>% 
+  gather(key = "variable", value = "value", -sample_id, -blueprint_labels) %>% #sort by the mean value per variable
+    ggboxplot(x = "variable", y = "value", color = "variable") +
+  theme_minimal() +
+  theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(), axis.line = element_line(colour = "black")) +
+  labs(title = paste0("Boxplot showing",celltype,"spectra score"), x = "Blueprint Labels", y = "Spectra Score") + #rotate xlab
+  theme(axis.text.x = element_text(angle = 90)) +
+  scale_color_manual(values = c("#FBD0D1", "#F7A5A7", "#801E1E", "#E55352", "#F37374", "#B54242", "#0F4B82", "#5A9BD3", "#81B9E5", "#3E7BBF","#FBD0D1", "#F7A5A7", "#801E1E", "#E55352", "#F37374", "#B54242", "#0F4B82", "#5A9BD3", "#81B9E5", "#3E7BBF","#FBD0D1", "#F7A5A7", "#801E1E", "#E55352", "#F37374", "#B54242", "#0F4B82", "#5A9BD3", "#81B9E5", "#3E7BBF")) +
+  theme(legend.position = "none")
+ # save
+ a
+  ggsave(paste0(figures_loc, "5_",celltype,"_spectra_boxplot.pdf"), plot = a, device = "pdf", width = 10, height = 10, units = "in", dpi = 300)
+}
+
+```
+
+
+
+
+```{r}
+
+# assume your data.frame is called df
+meta_cols <- c("orig.ident", "sample_id", "family_member",
+               "carrier_status", "assigned_celltype", "seurat_clusters")
+#only keeps the column names that begin with global.all 
+spectra_columns <- colnames(spectra)[str_starts(colnames(spectra), "global.all")]
+#get a list of columsn beginning with  X
+pathway_mat <- spectra %>%
+  group_by(disease_presentation,raw_assigned_celltype) %>%
+    summarise(across(spectra_columns, \(x) mean(x, na.rm = TRUE))) %>%
+                         ungroup()
+#convert all spectra columns to numeric
+transpose_pathway <- t(pathway_mat  %>%
+  dplyr::select(-c(disease_presentation, raw_assigned_celltype) )) 
+# colnames(transpose_pathway) <- pathway_mat$group
+# transpose_pathway <- as.data.frame(lapply(transpose_pathway, function(x) as.numeric(as.character(x))))
+
+```
+
+```{r}
+
+# ---- 5) compute correlation across groups ----
+cor_mat <- cor(pathway_mat  %>%
+  dplyr::select(-c(disease_presentation, raw_assigned_celltype) ), use = "pairwise.complete.obs", method = "pearson")
+
+# ---- 6) plot heatmap with annotations ----
+acc <- pheatmap(
+  cor_mat,
+  # annotation_col = pathway_mat %>% dplyr::select(c(disease_presentation, assigned_celltype)),
+  # annotation_row = pathway_mat %>% dplyr::select(c(disease_presentation, assigned_celltype)),
+  clustering_method = "complete",
+  display_numbers = FALSE,
+  show_colnames =F,
+  show_rownames = F,
+  main = "Group–Group Correlation (spectra means)"
+)
+
+```
+
+
+```{r}
+
+# --- 1) Run pheatmap once, capture the object (no plotting to screen) ---
+k <- 3  # set your desired number of column clusters
+
+ph <- pheatmap(
+  cor_mat,
+  clustering_distance_rows = "euclidean",
+  clustering_distance_cols = "euclidean",
+  clustering_method = "complete",
+  silent = TRUE              # <- capture object without drawing immediately
+)
+
+# --- 2) Cut the column dendrogram into k clusters (from pheatmap's tree_col) ---
+col_clusters <- cutree(ph$tree_col, k = k)          # named by column names of cor_mat
+
+# --- 3) For each cluster, compute mean correlation to all *other* columns ---
+between_mean_cor <- sapply(1:k, function(cl) {
+  members <- names(col_clusters[col_clusters == cl])
+  others  <- setdiff(colnames(cor_mat), members)
+  if (length(members) == 0L || length(others) == 0L) return(Inf)
+  mean(cor_mat[members, others], na.rm = TRUE)
+})
+
+# --- 4) Identify the "lowest correlation" cluster and extract its column names ---
+target_cl <- which.min(between_mean_cor)
+low_corr_columns <- names(col_clusters[col_clusters == target_cl])
+low_corr_columns  # <- your requested vector of column names
+
+# --- 5) Build annotations using the pheatmap-derived clusters ---
+ann <- data.frame(
+  cluster = factor(col_clusters, levels = sort(unique(col_clusters))),
+  target  = ifelse(col_clusters == target_cl, "TargetCluster", "Other")
+)
+rownames(ann) <- names(col_clusters)
+
+ann_colors <- list(
+  cluster = setNames(brewer.pal(max(3, length(levels(ann$cluster))), "Set3"),
+                     levels(ann$cluster)),
+  target  = c(TargetCluster = "red", Other = "grey80")
+)
+
+# --- 6) (Optional) Reorder matrix by clusters to show clear blocks + gaps ---
+ord <- order(col_clusters)
+cor_ord <- cor_mat[ord, ord]
+sizes <- as.integer(table(col_clusters[ord]))
+gaps  <- cumsum(head(sizes, -1))
+
+# --- 7) Plot heatmap with highlighted target cluster (using pheatmap again) ---
+pheatmap(
+  cor_ord,
+  cluster_rows = TRUE,
+  cluster_cols = TRUE,
+  gaps_row = gaps,
+  gaps_col = gaps,
+  annotation_row = ann[rownames(cor_ord), , drop = FALSE],
+  annotation_col = ann[colnames(cor_ord), , drop = FALSE],
+  annotation_colors = ann_colors,
+  show_colnames = FALSE,
+  show_rownames = FALSE,
+  main = sprintf("Correlation Heatmap (pheatmap-derived clusters, target = %d)", target_cl)
+)
+```
+```{r}
+tst <- spectra %>% #melt and keep disease_presentation
+  dplyr::select( disease_presentation,low_corr_columns) %>% #melt
+  gather(key = "variable", value = "value", -disease_presentation)
+#save tst
+write.csv(tst, file.path(PROJECT_DIR, "files/r_analysis/spectra_lowcorr_melted.csv"), row.names = FALSE)
+```
+
+
+```{r}
+library(GGally)
+
+# subset your original data frame (assuming it's p_data or similar)
+df_low <- spectra %>% #melt and keep disease_presentation
+  dplyr::select( disease_presentation,low_corr_columns) %>% #melt
+  gather(key = "variable", value = "value", -disease_presentation) %>% 
+  group_by(disease_presentation, variable) %>%
+  summarise(mean = -log2(mean(value, na.rm = TRUE)), std= sd(value, na.rm = TRUE)) 
+#remove global.all from variable names
+df_low$variable <- gsub("global.all.", "", df_low$variable)
+#change std to scientifc
+# df_low$std <- format(df_low$std, scientific = TRUE)
+ggscatter(df_low, x = "variable", y = "disease_presentation", size="mean",
+          color = "std", orientation= "horizontal",
+          xlab = "Variable", ylab = "Value") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5)) 
+```
+
+```{r}
+
+
+# ---- 1) long/melted data ----
+spectra_long <- spectra %>%
+  dplyr::select(disease_presentation, dplyr::all_of(low_corr_columns)) %>%
+  tidyr::pivot_longer(-disease_presentation, names_to = "variable", values_to = "value")
+
+# If you plotted -log2 before, apply it here (optional):
+# spectra_long <- spectra_long %>% mutate(value = -log2(pmax(value, .Machine$double.eps)))
+
+# ---- 2) Hedges' g (Cohen's d, bias-corrected) ----
+cohen_g_two <- function(x1, x2) {
+  n1 <- sum(!is.na(x1)); n2 <- sum(!is.na(x2))
+  m1 <- mean(x1, na.rm = TRUE); m2 <- mean(x2, na.rm = TRUE)
+  v1 <- stats::var(x1, na.rm = TRUE); v2 <- stats::var(x2, na.rm = TRUE)
+  sp_num <- (n1 - 1) * v1 + (n2 - 1) * v2
+  sp_den <- (n1 + n2 - 2)
+  if (!is.finite(sp_num) || sp_den <= 0 || sp_num <= 0) {
+    return(c(low = NA_real_, est = NA_real_, high = NA_real_, n1 = n1, n2 = n2))
+  }
+  sp <- sqrt(sp_num / sp_den)
+  d  <- (m2 - m1) / sp
+  J  <- 1 - 3 / (4 * (n1 + n2) - 9)
+  g  <- J * d
+  se <- sqrt((n1 + n2) / (n1 * n2) + (g^2) / (2 * (n1 + n2 - 2)))
+  c(low = g - 1.96 * se, est = g, high = g + 1.96 * se, n1 = n1, n2 = n2)
+}
+
+# ---- 3) per-feature p-values (Wilcoxon by default) + FDR ----
+contrast_stats <- function(df, g1, g2, label, test = c("wilcox", "t")) {
+  test <- match.arg(test)
+  out <- df %>%
+    filter(disease_presentation %in% c(g1, g2)) %>%
+    group_by(variable) %>%
+    group_modify(~{
+      x1 <- .x$value[.x$disease_presentation == g1]
+      x2 <- .x$value[.x$disease_presentation == g2]
+      gci <- cohen_g_two(x1, x2)
+      p <- tryCatch(
+        {
+          if (test == "wilcox") {
+            wilcox.test(x1, x2, alternative = "two.sided", exact = FALSE)$p.value
+          } else {
+            t.test(x1, x2, var.equal = FALSE)$p.value
+          }
+        },
+        error = function(e) NA_real_
+      )
+      tibble(
+        d_low = gci["low"], d = gci["est"], d_high = gci["high"],
+        p = p, n1 = gci["n1"], n2 = gci["n2"]
+      )
+    }) %>%
+    ungroup() %>%
+    mutate(
+      contrast = label,
+      p_adj = p.adjust(p, method = "BH"),      # FDR within this contrast
+      mlog10_padj = -log10(p_adj)
+    )
+  out
+}
+
+eff_none_mod <- contrast_stats(spectra_long, "None",     "Moderate", "None→Moderate")
+eff_mod_sev  <- contrast_stats(spectra_long, "Moderate", "Severe",   "Moderate→Severe")
+eff_none_sev <- contrast_stats(spectra_long, "None",     "Severe",   "None→Severe")
+
+effects <- bind_rows(eff_none_mod, eff_mod_sev, eff_none_sev) %>%
+  mutate(variable_clean = gsub("^global\\.all\\.", "", variable))
+
+# Cap size to keep the legend readable (e.g., 0..10 corresponds to p_adj from 1 to 1e-10)
+effects <- effects %>%
+  mutate(size_scaled = pmin(mlog10_padj, 10))
+
+# Keep the top N features by max |d| across contrasts (for readability)
+topN <- 25
+keep_vars <- effects %>%
+  group_by(variable_clean) %>%
+  summarise(max_abs = max(abs(d), na.rm = TRUE), .groups = "drop") %>%
+  slice_max(max_abs, n = topN) %>%
+  pull(variable_clean)
+
+effects_plot <- effects %>% filter(variable_clean %in% keep_vars)
+
+# ---- 4) Dot chart with size mapped to adjusted p-value ----
+p <- ggplot(
+  effects_plot,
+  aes(x = d, y = reorder(variable_clean, abs(d), FUN = max), color = contrast)
+) +
+  geom_segment(aes(x = 0, xend = d, yend = variable_clean), alpha = 0.5) +
+  geom_point(aes(size = size_scaled)) +
+  geom_vline(xintercept = 0, linetype = 2) +
+  coord_flip() +
+  scale_size_continuous(
+    name   = "adj. p (−log10)",
+    range  = c(1.5, 6),
+    breaks = c(1, 2, 3, 5, 10),
+    limits = c(0, 10)
+  ) +
+  labs(
+    y = NULL,
+    x = "Hedges' g (Cohen's d, bias-corrected)\npositive = higher in second group",
+    color = "Comparison",
+    title = "Per-feature effect sizes with FDR (point size = −log10 adj. p)"
+  ) +
+  theme_pubr() +
+  rotate_x_text(angle = 90) +
+  theme(axis.text.y = element_text(size = 8))
+
+p
+```
+
+

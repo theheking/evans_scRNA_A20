@@ -27,21 +27,34 @@ The variant was identified in the proband, her mother and brother, although only
 
 These findings link a non-coding *TNFAIP3* variant to immune dysregulation in paediatric Evans syndrome, highlighting that disease may involve lineage-specific immune alterations rather than uniform nuclear factor-κB hyperactivation.
 
-Analysis Pipeline Overview
---------------------------
+How the code is organised
+-------------------------
 
 All code is in the `GitHub repository <https://github.com/theheking/evans_scRNA_A20>`_ and archived on Zenodo.
-``pipeline/`` goes from FASTQ to the processed count matrix (Cell Ranger, HTO demultiplexing, QC, Harmony
-integration, SingleR and ScType annotation, RNA velocity). ``analysis/`` holds the downstream analyses and
-figures. The sections below show each script and notebook. Samples are labelled with de-identified IDs only.
+``analysis/`` holds R Markdown notebooks in numbered parts that follow the paper, ``bash/`` holds the cluster scripts
+in the order they run, and ``pipeline/`` rebuilds the processed matrix from FASTQ. Samples are labelled with
+de-identified IDs only.
 
 .. toctree::
    :maxdepth: 1
-   :caption: Analysis Pipeline:
+   :caption: Analysis (R Markdown)
 
-   data_processing_quantification
-   cell_annotation_clustering
-   regulatory_program_inference
-   differential_and_neighbourhood_analysis
-   targeted_locus_analysis
+   part1_cells
+   part2_tnfaip3
+   part3_differential_expression
+   part4_spectra
+   part5_velocity
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Processing
+
+   bash_scripts
+   pipeline
+
+.. toctree::
+   :maxdepth: 1
+   :caption: More
+
    code/rendered_reports
+   not_in_paper

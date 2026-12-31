@@ -1,0 +1,1265 @@
+---
+title: "3.1 Differential expression, proband vs each sample"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: true
+keep_tex: true
+latex_engine: xelatex
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+source(file.path(PROJECT_DIR, "analysis/shared/palettes.R"))   # shared figure colours
+```
+
+
+
+\newpage
+This html handles the differential gene expression and gene ontology enrichment between celltypes, patients and carrier status. 
+
+```{r, setup, include=TRUE}
+library(ggpubr)
+library(ggplot2)
+library(Seurat)
+library(EnsDb.Hsapiens.v86)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(tidyr)
+library(clusterProfiler)
+library(pheatmap)
+library(SeuratObject)
+#library(SeuratDisk)
+library(scCustomize)
+library(tidyverse)
+library(ggdendro)
+library(vegan)
+library(colorspace)
+library(cowplot)
+library(ggalluvial)
+library(msigdbr)
+library(ggrepel)
+library(dplyr)
+library(patchwork)
+library(ggExtra)
+library(rstatix)
+library(pheatmap)
+
+pal2 <- c(
+  "#1f78b4",   "#33a02c",  "#ff7f00",   "#6a3d9a",  "#e31a1c",  "#a6cee3",  "#b2df8a",  "#fdbf6f",  "#cab2d6",  "#fb9a99",  "#ffff99",  "#8dd3c7",  "#d9d9d9",  "#f781bf",  "#999999",  "#bc80bd",  "#ccebc5"   
+)
+
+pal3 <- c("#FC8B9F","#89B432","#645AA4","#F6E6BD", "#EE5A5A", "#315A7B", "#31573F", "#DE73CD",
+           "#81B9E5","#F7A5A7", "#801E1E", "#FF8B00", "#FFB300", "#FFDA00", "#A3D8E0" )
+annotation_col <- list(Sample = c(Carrier="#2179b4", 
+                                  `Non-carrier`="#cb78b1", 
+                                  Proband="#325840"),
+                       Celltype = c(`Pre-B-cells` = "#8ed2c6", 
+                                    `Natural-killer--cells` = "#fdbf6f", 
+                                    `Naive-CD4+-T-cells` = "#ee5b5b", 
+                                    `Classical-Monocytes` = "#36a047", 
+                                    `Memory-CD4+-T-cells` = "#6b3f98", 
+                                    `Naive-CD8+-T-cells` = "#b4d88b"))
+# Define core desired palette colors
+base_celltype_colors <- c(`B-cells` = "#2179b4", `NK-cells` = "#c83659", `CD4+-T-cells` = "#80b641", `Monocytes` = "#86d2de", `CD8+-T-cells` = "#dbb13a")
+annotation_col2 <- list(
+  Sample = c(Carrier="#2179b4", `Non-carrier`="#cb78b1", Proband="#325840"),
+  Celltype = base_celltype_colors
+)
+coolwarm_rev <- colorRampPalette(RColorBrewer::brewer.pal(n = 11, name = "RdBu"))(100)
+hallmark_sets <- c(
+  "HALLMARK_TNFA_SIGNALING_VIA_NFKB",   # NF-kB (TNF->NFkB)
+  "HALLMARK_INTERFERON_GAMMA_RESPONSE", # IFN-γ
+  "HALLMARK_INTERFERON_ALPHA_RESPONSE", # IFN-α
+  "HALLMARK_IL6_JAK_STAT3_SIGNALING",   # IL6/JAK-STAT3
+  "HALLMARK_TGF_BETA_SIGNALING"         # TGF-β
+)
+sig_thr <- 0.05
+pal <- c("NF-kB"="#DE8E51","IFN-α Cytokine"="#1C1831",
+           "Other Cytokines"="#7B8BE1","Other"="grey80")
+  
+priority_order <- c(
+  "HALLMARK_TNFA_SIGNALING_VIA_NFKB",
+  "HALLMARK_INTERFERON_GAMMA_RESPONSE",
+  "HALLMARK_INTERFERON_ALPHA_RESPONSE",
+  "HALLMARK_IL6_JAK_STAT3_SIGNALING",
+  "HALLMARK_TGF_BETA_SIGNALING"
+)
+```
+
+
+
+Read in analysis object. The commented section is to make convert the seurat object into a python compatible matrix for importation into scanpy. 
+```{r, include=FALSE}
+mainloc <- PROJECT_DIR
+figures_loc <- file.path(PROJECT_DIR, "results/figures/")
+
+# Helper also defined in 01_cells/04_composition_and_correlation.Rmd; repeated here so this notebook runs on its own.
+# 1) Flatten all list-columns to character
+flatten_lists_for_csv <- function(df) {
+  list_cols <- vapply(df, is.list, logical(1))
+  if (any(list_cols)) {
+    df[list_cols] <- lapply(df[list_cols], function(col) {
+      vapply(col, function(x) {
+        if (is.null(x)) return(NA_character_)
+        if (is.atomic(x)) return(paste(x, collapse = ";"))  # scalars/vectors
+        # nested list / data.frame → JSON
+        jsonlite::toJSON(x, auto_unbox = TRUE)
+      }, character(1))
+    })
+  }
+  # Drop heavy attributes that can carry lists (optional but helpful)
+  mostattributes(df) <- NULL
+  df
+}
+
+# Read infile.path(PROJECT_DIR, "results/objects/04_pbmc_celltype_analysis.rds")
+pbmc_analysis <- readRDS(file.path(PROJECT_DIR, "results/objects/04_pbmc_celltype_analysis.rds"))
+Idents(pbmc_analysis) <- "blueprint_labels"
+
+pbmc_analysis_tcells <- subset(pbmc_analysis, idents = c("CD4+ T-cells","CD8+ T-cells","B-cells"))
+Idents(pbmc_analysis_tcells) <- "sctype_classification"
+
+pbmc_analysis_tcells <- subset(pbmc_analysis_tcells, idents = c("Naive CD4+ T cells","Memory CD4+ T cells","Memory CD4+ T cells","Naive CD8+ T cells","CD8+ NKT-like cells" ))
+```
+
+
+
+
+
+
+## Lineage-Specific Marker Profiles Across Donors
+To evaluate the transcriptional stability of identified lineages across biological backgrounds, we calculate cell-type-specific marker expression profiles. Wilcoxon rank-sum testing isolates the top 5 differentially expressed features per donor within each primary blood lineage. Mostly interested in the CD-8 T cells and B cells. CD-4 T cells before and after stem cell transplant. 
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+Idents(pbmc_analysis) <- "sctype_classification"
+for (celltype in c("Naive CD8+ T cells" ,"Naive CD4+ T cells","Natural killer  cells","Non-classical monocytes","Pre-B cells")){
+  print(celltype)
+  pbmc_marker_subset <- subset(pbmc_analysis, idents=celltype )
+  Idents(pbmc_marker_subset) <- "family_member"
+  pbmc_marker_subset_markers <- FindAllMarkers(pbmc_marker_subset, min.pct = 0.25, logfc.threshold = 0.25)
+top5 <- pbmc_marker_subset_markers %>% group_by(cluster) %>% top_n(n = 5, wt = avg_log2FC)
+to_plot <- unique(top5$gene)
+plot <- DotPlot(pbmc_marker_subset , features = to_plot, group.by = "family_member") + #rotate the xlabels 90
+  theme(axis.text.x = element_text(angle = 90, hjust = 1)) + coord_flip() +
+  labs(title = paste0("Top 5 markers for each cluster in ", celltype))
+ggsave(paste0(figures_loc,"3_dotplot_",celltype,".pdf"), plot) }
+```
+
+
+## High-Density Differential Volcanos (Proband Baseline vs Cohorts)
+To characterize the molecular shifts associated with severe clinical presentation and the subsequent post-transplant recovery, we perform comprehensive pairwise differential expression testing. We track transcriptomic kinetics across all five major immune cell types, comparing the pre-treatment proband baseline against individual family controls and the post-transplant profile.
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+if (file.exists(paste0(mainloc,"/files/3_Supplementary_Table_DEG_Celltype.csv"))) {
+  celltype_df <- read.csv(paste0(mainloc,"/files/3_Supplementary_Table_DEG_Celltype.csv"), row.names = 1)
+} else {
+  celltype_df <- data.frame(celltype = character(), sample_id = character(), p_val = numeric(), avg_log2FC = numeric(), pct.1 = numeric(), pct.2 = numeric(), p_val_adj = numeric(), log10pval = numeric(), significance = character(), genename = character(), significant_genes = logical())
+  
+  for (ident2 in c("P1_postSCTx", "MOTHER", "BROTHER", "FATHER")) {
+    for (celltype in c("CD4+ T-cells", "B-cells", "NK cells", "CD8+ T-cells", "Monocytes")) {
+      Idents(pbmc_analysis) <- "blueprint_labels"
+      pbmc_subset <- subset(pbmc_analysis, idents = celltype)
+      Idents(pbmc_subset) <- "sample_id"
+      
+      pbmc_subset_markers <- FindMarkers(pbmc_subset, ident.1 = "P1_preSCTx", ident.2 = ident2, min.pct = 0.25, test.use = "wilcox_limma", verbose = FALSE)
+      pbmc_subset_markers$p_val_adj[pbmc_subset_markers$p_val_adj == 0] <- 1e-13
+      pbmc_subset_markers$log10pval <- -log10(pbmc_subset_markers$p_val_adj)
+      
+      pbmc_subset_markers$significance <- ifelse(pbmc_subset_markers$p_val_adj < 0.05 & pbmc_subset_markers$avg_log2FC > 0, "Upregulated", 
+                                                 ifelse(pbmc_subset_markers$p_val_adj < 0.05 & pbmc_subset_markers$avg_log2FC < 0, "Downregulated", "Not significant"))
+      pbmc_subset_markers$genename <- rownames(pbmc_subset_markers)
+      
+      pbmc_subset_markers <- pbmc_subset_markers %>% arrange(desc(log10pval))
+      pbmc_subset_markers$significant_genes <- pbmc_subset_markers$genename %in% head(pbmc_subset_markers$genename, 30)
+      pbmc_subset_markers$significant_genes <- ifelse(pbmc_subset_markers$genename %in% tail(pbmc_subset_markers$genename, 30) | pbmc_subset_markers$significant_genes, TRUE, FALSE)
+      
+      a <- ggscatter(pbmc_subset_markers, x = "avg_log2FC", y = "log10pval", xlab = "log2FC", ylab = "-log10(p-value)", 
+                     title = paste0(celltype, ": Proband Pre vs ", ident2), color = "significance", palette = c("skyblue", "darkgrey", "pink"))
+      b <- a + ggrepel::geom_text_repel(aes(label = if_else(significant_genes, genename, "")), max.overlaps = 10, size = 2.5)
+      
+      ggsave(paste0(figures_loc, "3_", celltype, "_", ident2, ".pdf"), b, width = 6, height = 5)
+      
+      pbmc_subset_markers$celltype <- celltype
+      pbmc_subset_markers$sample_id <- ident2
+      celltype_df <- rbind(celltype_df, pbmc_subset_markers)
+    }
+  }
+  write.csv(celltype_df, file = paste0(mainloc,"/files/3_Supplementary_Table_DEG_Celltype.csv"))
+}
+
+```
+
+### Fine cell types (ScType): Table E23B
+The same comparisons (proband before transplant vs each other sample) in five fine ScType cell types. Table E23A holds
+the broad SingleR cell types from the chunk above, which are also used in Fig 4E. The result is cached; delete the file to recompute it.
+
+```{r deg-sctype}
+sctype_deg_file <- file.path(PROJECT_DIR, "results/tables/3_Supplementary_Table_DEG_Celltype_sctype.csv")
+if (file.exists(sctype_deg_file)) {
+  celltype_df_sctype <- read.csv(sctype_deg_file, row.names = 1)
+} else {
+  # Use the deposited ScType labels (ArrayExpress cell_metadata.tsv.gz, copied to files/): ScType label transfer is not
+  # exactly reproducible between runs. Sample + 16-bp barcode identifies each cell, whatever prefix or suffix is used.
+  deposited <- read.delim(gzfile(file.path(PROJECT_DIR, "files/cell_metadata.tsv.gz")), check.names = FALSE)
+  # Full object (all 69,541 cells): the analysis object used elsewhere here has rare cell types removed
+  pbmc_full <- readRDS(file.path(PROJECT_DIR, "results/objects/03_pbmc_celltype_sctype.rds"))
+  bc16 <- function(x) regmatches(x, regexpr("[ACGT]{16}", x))
+  idx <- match(paste(pbmc_full$sample_id, bc16(colnames(pbmc_full))),
+               paste(deposited$sample_id, bc16(deposited$barcode)))
+  stopifnot(ncol(pbmc_full) == nrow(deposited), !anyNA(idx), !anyDuplicated(idx))
+  pbmc_full$sctype_deposited <- deposited$sctype_classification[idx]
+  celltype_df_sctype <- data.frame()
+  for (ident2 in c("P1_postSCTx", "MOTHER", "BROTHER", "FATHER")) {
+    # "Natural killer  cells" has two spaces in the ScType labels
+    for (celltype in c("Naive CD8+ T cells", "Naive CD4+ T cells", "Natural killer  cells", "Non-classical monocytes", "Pre-B cells")) {
+      Idents(pbmc_full) <- "sctype_deposited"
+      pbmc_subset <- subset(pbmc_full, idents = celltype)
+      Idents(pbmc_subset) <- "sample_id"
+      # positive avg_log2FC = higher in the proband before transplant
+      markers <- FindMarkers(pbmc_subset, ident.1 = "P1_preSCTx", ident.2 = ident2, min.pct = 0.25, test.use = "wilcox_limma", verbose = FALSE)
+      markers$genename <- rownames(markers)
+      markers$celltype <- gsub(" +", " ", celltype)
+      markers$sample_id <- ident2
+      celltype_df_sctype <- rbind(celltype_df_sctype, markers)
+    }
+  }
+  dir.create(dirname(sctype_deg_file), recursive = TRUE, showWarnings = FALSE)
+  write.csv(celltype_df_sctype, file = sctype_deg_file)
+  rm(pbmc_full, pbmc_subset); gc()
+}
+table(celltype_df_sctype$celltype, celltype_df_sctype$sample_id)
+```
+
+
+## Functional Pathway Mapping (MSigDB Hallmark Intersection)
+
+To move from individual gene names to coordinated biological pathways, differential expression results are overlaid with molecular signatures from the MSigDB Hallmark collection. We track downstream activity across five primary inflammatory cascade pathways:
+- NF-$\kappa$B Signaling via TNF-$\alpha$
+- Interferon Gamma ($\text{IFN}-\gamma$) Response
+- Interferon Alpha ($\text{IFN}-\alpha$) Response
+- $\text{IL}-6$/JAK/STAT3 Signaling
+- $\text{TGF}-\beta$ Signaling
+
+To account for genes shared between these pathways, a standard hierarchical lookup index is implemented based on fixed priority thresholds, assigning each feature to a single primary category.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+## 1) Choose which pathways to label (Hallmark gene sets)
+
+
+# Optional: a friendly display label for each set
+pretty_names <- c(
+  HALLMARK_TNFA_SIGNALING_VIA_NFKB   = "NF-kB",
+  HALLMARK_INTERFERON_GAMMA_RESPONSE = "IFN-γ",
+  HALLMARK_INTERFERON_ALPHA_RESPONSE = "IFN-α",
+  HALLMARK_IL6_JAK_STAT3_SIGNALING   = "IL6/JAK-STAT3",
+  HALLMARK_TGF_BETA_SIGNALING        = "TGF-β"
+)
+
+## 2) Fetch the genes for these pathways
+msig <- msigdbr(species = "Homo sapiens", category = "H") %>%
+  filter(gs_name %in% hallmark_sets) %>%
+  dplyr::select(gs_name, gene_symbol)
+
+## 3) Handle overlaps: assign ONE pathway per gene using a priority order
+# Build a lookup: for each gene, pick the highest-priority pathway
+gene2path <- msig %>%
+  mutate(gs_name = factor(gs_name, levels = priority_order)) %>%
+  arrange(gene_symbol, gs_name) %>%                     # factor order = priority
+  group_by(gene_symbol) %>%
+  summarise(gs_name = dplyr::first(as.character(gs_name)),     # take top-priority pathway
+            .groups = "drop") %>%
+  mutate(pathway = pretty_names[gs_name]) %>%
+  dplyr::select(gene_symbol, pathway)
+
+## 4) Add the pathway label to your results 
+# If you're labeling a per-contrast table (e.g., pbmc_subset_markers), join that instead.
+celltype_df <- celltype_df %>%
+  left_join(gene2path, by = c("genename" = "gene_symbol")) %>%
+  mutate(pathway = if_else(is.na(pathway), "Other", pathway))
+
+# Optional: make it an ordered factor for consistent legends
+celltype_df$pathway <- factor(
+  celltype_df$pathway,
+  levels = c("NF-kB", "IFN-γ", "IFN-α", "IL6/JAK-STAT3", "TGF-β", "Other")
+)
+```
+
+
+
+
+```{r, include = FALSE}
+#map sample name and to family member asignment FATHER	Father	Non-carrier
+#BROTHER	Brother	Carrier
+#P1_postSCTx	Proband Post SC	Non-carrier
+#P1_preSCTx	Proband	Proband
+#MOTHER	Mother	Carrier
+
+celltype_df$family_member <- ifelse(celltype_df$sample_id=="BROTHER","Brother",
+                              ifelse(celltype_df$sample_id=="P1_postSCTx","Proband Post",
+                                  ifelse(celltype_df$sample_id=="MOTHER","Mother", "Father")))
+celltype_df$family_member <- ifelse(celltype_df$sample_id=="BROTHER","Carrier",
+                              ifelse(celltype_df$sample_id=="P1_postSCTx","Non-Carrier",
+                                  ifelse(celltype_df$sample_id=="MOTHER","Carrier", "Non-Carrier")))
+```
+
+## Pathway Modulation Across Post-Transplant Cell Types
+Next, I analysed the transcriptional response within the post-transplant proband profile to assess pathway recovery. The violin plots below show the distribution of average fold-change values across our primary pathway categories for each major cell type, annotated with Benjamini-Hochberg adjusted pairwise p-values.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+
+## 0) Choose which pathways to show (drop "Other" for cleaner contrasts)
+paths <- c("NF-kB", "IFN-γ", "IFN-α", "IL6/JAK-STAT3", "TGF-β")
+
+celltype_df_filtered <- celltype_df %>%
+  filter(sample_id=="P1_postSCTx") %>%
+  filter(pathway %in% paths) %>%
+  mutate(pathway = factor(pathway, levels = paths))
+
+## 1) Violin plot per celltype (your requested call, with a few niceties)
+p <- ggviolin(
+  celltype_df_filtered,
+  x = "pathway", y = "avg_log2FC",
+  fill = "pathway",
+  add = "boxplot", add.params = list(fill = "white"),
+  trim = TRUE, scale = "width"
+) +
+  facet_wrap(~ celltype, scales = "free_y") +
+  labs(x = "Pathway", y = "Average log2FC",
+       title = "NF-κB and comparator pathways per cell type") +
+  theme_classic() +
+  theme(legend.position = "none",
+        axis.text.x = element_text(angle = 30, hjust = 1))
+
+## 2) Statistical comparisons on the plot (Wilcoxon, BH-adjusted)
+# Pairwise tests within each cell type
+stats_pairwise <- celltype_df_filtered %>%
+  group_by(celltype) %>%
+  wilcox_test(avg_log2FC ~ pathway, p.adjust.method = "BH") %>%
+  add_significance() %>%
+  # positions for brackets
+  add_xy_position(x = "pathway", fun = "max", step.increase = 0.15)
+
+p_stats <- p + stat_pvalue_manual(
+  stats_pairwise,
+  label = "p.adj.signif",
+  tip.length = 0.01, bracket.size = 0.3, size = 3
+)
+
+print(p_stats)
+# ggsave("NFkB_vs_other_pathways_violin_by_celltype.pdf", p_stats, width = 12, height = 8)
+
+```
+
+
+## Comprehensive Summary of Pathway Statistics and Effects
+The table below outlines the changes in mean expression values for each pathway compared to the baseline NF-$\kappa$B configuration across all identified cell lineages:
+```{r}
+
+## 3) Mean differences vs NF-κB per cell type (summary table)
+means <- celltype_df_filtered %>%
+  group_by(celltype, pathway) %>%
+  summarise(
+    mean_log2FC = mean(avg_log2FC, na.rm = TRUE),
+    median_log2FC = median(avg_log2FC, na.rm = TRUE),
+    n = dplyr::n(),
+    .groups = "drop"
+  )
+
+# Wide and compute "NF-kB minus X" for each comparator pathway
+diff_vs_nfkb <- means %>%
+  dplyr::select(celltype, pathway, mean_log2FC) %>%
+  pivot_wider(names_from = pathway, values_from = mean_log2FC) %>%
+  mutate(across(all_of(setdiff(paths, "NF-kB")),
+                ~ `NF-kB` - .x,
+                .names = "diff_NFkB_minus_{col}")) %>%
+  arrange(celltype)
+
+print(diff_vs_nfkb)
+
+# Produces Cohen's d comparing each pathway to NF-κB per cell type
+effect_sizes <- celltype_df_filtered %>%
+  group_by(celltype) %>%
+  cohens_d(avg_log2FC ~ pathway, ref.group = "NF-kB", var.equal = FALSE) %>%
+  arrange(celltype, group2)
+
+knitr::kable(effect_sizes, 
+             digits = 4, align = "c") 
+# ggsave(paste0(figures_loc, "3_", celltype, "_", ident2, "_NFkB_highlight.pdf"), b)
+```
+
+## Direct Multi-group Standard Error Profiles (SEM)
+To verify the dispersion metrics of fold changes, mean representations are plotted along with Standard Errors of the Mean ($\pm\text{SEM}$). This analysis highlights pathway variation across individual cell lineages.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+summary_df <- celltype_df_filtered %>%
+  group_by(celltype, pathway) %>%
+  summarise(mean_log2FC = mean(avg_log2FC),
+            se = sd(avg_log2FC)/sqrt(n()), .groups="drop")
+
+ggplot(summary_df, aes(x=pathway, y=mean_log2FC, fill=pathway)) +
+  geom_col(position=position_dodge()) +
+  geom_errorbar(aes(ymin=mean_log2FC-se, ymax=mean_log2FC+se),
+                width=0.2, position=position_dodge(width=0.9)) +
+  facet_wrap(~celltype) +
+  theme_classic() +
+  labs(y="Mean log2FC (±SEM)")
+```
+
+
+## Detailed T-Cell Lineage Sub-Profiling Loop
+To determine whether fine-grained T-cell states show patient-specific differences, we isolate the total $CD4^+$, $CD8^+$, and B-cell subsets. We then map the top 5 markers for each sub-phenotype across patient layers.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+Idents(pbmc_analysis_tcells) <- "sample_id"
+
+for (patient in unique(pbmc_analysis_tcells@meta.data$sample_id)){
+  print(patient)
+  pbmc_marker_subset <- subset(pbmc_analysis_tcells, subset = sample_id == patient)
+  Idents(pbmc_marker_subset) <- "sctype_classification"
+  pbmc_marker_subset_markers <- FindAllMarkers(pbmc_marker_subset, min.pct = 0.25, logfc.threshold = 0.25)
+  top5 <- pbmc_marker_subset_markers %>% group_by(cluster) %>% top_n(n = 5, wt = avg_log2FC)
+  to_plot <- unique(top5$gene)
+  plot <- DotPlot(pbmc_marker_subset , features = to_plot, group.by = "sctype_classification") + #rotate the xlabels 90
+    theme(axis.text.x = element_text(angle = 90, hjust = 1)) + coord_flip() +
+    labs(title = paste0("Top 5 markers for each cluster in ", patient))
+  ggsave(paste0(figures_loc,"3_tcell_dotplot_",patient,".pdf"), plot) }
+
+
+```
+
+
+The two chunks below find markers across all ~70,000 cells in ~30 groups. With the presto package this takes minutes; with base R it can take days, so they run only when presto is installed (`remotes::install_github("immunogenomics/presto")`). They draw exploratory dot plots only; no figure or supplementary table depends on them.
+
+```{r, eval = requireNamespace("presto", quietly = TRUE)}
+#Filter for only the T-cells then find the markers using the groups of blueprint_labels_fine
+#remove celltypes below 100 cells
+#check the number of cells pbmc_analysis
+num_cells <- 600
+select_groups <- names(table(pbmc_analysis@meta.data$sctype_classification)[table(pbmc_analysis@meta.data$sctype_classification) > num_cells])
+Idents(pbmc_analysis) <- "sctype_classification"
+pbmc_analysis_filt <- subset(pbmc_analysis, idents = select_groups)
+#repeat with blueprint_labels
+Idents(pbmc_analysis_filt) <- "blueprint_labels"
+#check the number of cells pbmc_analysis
+select_groups <- names(table(pbmc_analysis@meta.data$blueprint_labels)[table(pbmc_analysis@meta.data$blueprint_labels) > num_cells])
+pbmc_analysis_filt <- subset(pbmc_analysis_filt, idents = select_groups)
+
+#chane " "to "_"
+pbmc_analysis_filt$sctype_classification_rep <- str_replace(pbmc_analysis_filt$sctype_classification," ","_")
+pbmc_analysis_filt$sctype_classification_carrier <- paste0(pbmc_analysis_filt$sctype_classification_rep,"_",pbmc_analysis_filt$carrier_status)
+Idents(pbmc_analysis_filt) <- "sctype_classification_carrier"
+all_markers <- FindAllMarkers(object = pbmc_analysis_filt) %>%
+    Add_Pct_Diff() %>%
+    filter(pct_diff > 0.6)
+
+top_markers <- Extract_Top_Markers(marker_dataframe = all_markers, num_genes = 3, named_vector = FALSE,
+    make_unique = TRUE)
+
+Clustered_DotPlot(seurat_object = pbmc_analysis_filt, features = top_markers)
+
+```
+
+
+```{r, eval = requireNamespace("presto", quietly = TRUE)}
+pbmc_analysis_filt$blueprint_labels_carrier <- paste0(pbmc_analysis_filt$blueprint_labels,"_",pbmc_analysis_filt$carrier_status)
+Idents(pbmc_analysis_filt) <- "blueprint_labels_carrier"
+all_markers <- FindAllMarkers(object = pbmc_analysis_filt) %>%
+    Add_Pct_Diff() %>%
+    filter(pct_diff > 0.6)
+
+top_markers <- Extract_Top_Markers(marker_dataframe = all_markers, num_genes = 3, named_vector = FALSE,
+    make_unique = TRUE)
+
+Clustered_DotPlot(seurat_object = pbmc_analysis_filt, features = top_markers)
+
+```
+
+
+
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+
+celltype_df_filt_count <- celltype_df %>%
+  dplyr::filter(
+         sample_id == "P1_postSCTx",   # or "" etc.
+         p_val_adj < 0.05,
+         abs(avg_log2FC)>1,
+         ((pct.1>0.1)|(pct.2>0.1)) ) %>% #count significance celltype pathway cont the nuber
+  dplyr::select(celltype, pathway, significance) %>%
+  group_by(celltype, significance,pathway) %>%
+  summarise(n = n())
+
+#create a boxplot that shows the total number of DEGs down adn up regulated in each celltype
+ggbarplot(celltype_df_filt_count, x = "celltype", y = "n",
+          fill = "pathway", 
+          label = TRUE, lab.col = "black", 
+          xlab = "Cell type", ylab = "Number of DEGs") +
+  facet_wrap(~significance) 
+ggsave(paste0(figures_loc,"3_barplot_DEGs_per_celltype_pathway.pdf"))
+```
+
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#only filter for pathwya 
+celltype_df_filt_count %>% filter(pathway!="Other") %>%
+  ggbarplot(x = "pathway", y = "n",
+          fill = "celltype", 
+          label = FALSE, lab.col = "black", orientation="horizontal", 
+          xlab = "Cell type", ylab = "Number of DEGs (abs logFC > 1 & p.adj < 0.05)") +
+  facet_wrap(~significance) 
+ggsave(paste0(figures_loc,"3_barplot_DEGs_per_pathway.pdf"), width=8, height=4)
+```
+
+
+show the average log2FC vs -log10 pval for each cell type with NF-kB highlighted and a few genes labelled.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+celltype_df_filt_count <- celltype_df %>%
+  dplyr::filter(
+         sample_id == "P1_postSCTx",   # or "" etc.
+         p_val_adj < 0.05,
+         abs(avg_log2FC)>1,
+         ((pct.1>0.1)|(pct.2>0.1)) ) %>% #count significance celltype pathway cont the nuber
+  dplyr::select(celltype, pathway, significance,avg_log2FC) %>%
+  group_by(celltype, significance,pathway) %>%
+  summarise(n = n(),mean_log2FC=mean(avg_log2FC))
+
+#plot scatterplot
+ggscatter(celltype_df_filt_count, x = "mean_log2FC", y = "n",
+          color = "pathway", lab.col = "black", 
+          xlab = "Mean log2FC", ylab = "Number of DEGs", yscale="log10", 
+          shape = "celltype", palette = pathway_cols)   # analysis/shared/palettes.R
+```
+
+```{r}
+
+
+for (selected_celltype in c("Monocytes","B-cells","CD4+ T-cells","CD8+ T-cells","NK cells")){
+  ## ---- data (your filter) ----
+  celltype_df_filtered <- celltype_df %>%
+    filter(celltype == selected_celltype,
+           sample_id == "P1_postSCTx",
+           !is.na(p_val_adj)) %>%
+    mutate(log10pval = if (!"log10pval" %in% names(.)) -log10(p_val_adj) else log10pval) %>%
+    mutate(significant_genes = if ("significant_genes" %in% names(.)) significant_genes else p_val_adj < sig_thr) %>%
+    mutate(
+      pathway_highlight = ifelse(pathway == "NF-kB", "NF-kB",
+                          ifelse(pathway %in% c("IL6/JAK-STAT3","IFN-γ"), "Other Cytokines",
+                          ifelse(pathway == "IFN-α", "IFN-α Cytokine", "Other"))),
+      pathway_highlight = factor(pathway_highlight,
+                                 levels = c("NF-kB","IFN-α Cytokine","Other Cytokines","Other"))
+    )
+  
+ celltype_df_sig <- celltype_df_filtered %>% 
+        filter(p_val_adj < 0.05,
+         abs(avg_log2FC)>1,
+         ((pct.1>0.1)|(pct.2>0.1)))
+  ## 2) Label a few top NF-kB genes (optional)
+  label_df <- celltype_df_sig %>%
+    filter(pathway_highlight == "NF-kB") %>%
+    slice_max(log10pval, n = 10)
+  
+  ## 3) Main scatter (significant genes only)
+  p_scatter <- ggplot(celltype_df_filtered,
+                      aes(avg_log2FC, log10pval, colour = pathway_highlight)) +
+    geom_point(alpha = 0.75) +
+    ggrepel::geom_text_repel(data = label_df,
+                             aes(label = genename),
+                             box.padding = 0.3, point.padding = 0.2,
+                             size = 3, max.overlaps = 25) +
+    scale_colour_manual(values = pal, drop = FALSE) +
+    geom_vline(xintercept = c(-1, 1), linetype = "dotted", linewidth = 0.3) +
+        geom_hline(yintercept = -log10(0.05), linetype = "dotted", linewidth = 0.3) +
+    theme_classic() +
+    labs(x = "log2 fold change", y = "-log10 adj p-value", colour = "Pathway")
+  stats_sig <- celltype_df_filtered %>%
+    wilcox_test(log10pval ~ pathway_highlight, p.adjust.method = "BH") %>%
+    add_significance() %>%
+    add_xy_position(x = "pathway_highlight", fun = "median")
+  stats_sig_df <- flatten_lists_for_csv(stats_sig)
+
+  
+  
+  ## ---- 3) Effect sizes vs NF-kB (Cohen's d with 95% CI) ----
+  # Reference = NF-kB
+  eff_fc <- celltype_df_filtered %>%
+    cohens_d(avg_log2FC ~ pathway_highlight, ref.group = "NF-kB",ci = TRUE, conf.level = 0.95) %>%
+    filter(group2 != "NF-kB") %>%
+    mutate(metric = "log2FC")
+  
+  eff_sig <- celltype_df_filtered %>%
+    cohens_d(log10pval ~ pathway_highlight, ref.group = "NF-kB",ci = TRUE, conf.level = 0.95) %>%
+    filter(group2 != "NF-kB") %>%
+    mutate(metric = "-log10 adj p")
+  
+  eff_all <- bind_rows(eff_fc, eff_sig)
+## --- 3) Side boxplot (SIGNIFICANT genes only) ---
+p_boxes <- ggboxplot(
+  data   = celltype_df_sig,
+  x      = "pathway_highlight",
+  y      = "avg_log2FC",
+  fill   = "pathway_highlight",
+  palette = pal,                    # named vector you already defined
+  width   = 0.7,
+  add     = "jitter",
+  orientation = "horizontal",
+  add.params = list(size = 0.7, alpha = 0.35)
+) +
+  labs(x = "", y = "log2FC of Sig. DEGs Between Proband Pre and Post Transplant") +
+  theme_classic() +
+  theme(
+    legend.position = "none"
+  ) 
+
+## --- 4) Assemble with legend at the bottom ---
+p_scatter_marg <- (p_scatter / p_boxes) +
+  plot_layout(widths = c(2.6, 1.2), guides = "collect") &
+  theme(legend.position = "bottom", legend.title = element_text(size = 10))
+
+  #save the eff_all to a csv file and stats_sig
+  write.csv(eff_all, file = paste0(figures_loc, "3_effect_sizes",selected_celltype,"_vs_NFkB.csv"), row.names = FALSE)
+  write.csv(stats_sig_df, file = paste0(figures_loc, "3_stats",selected_celltype,"_significance_vs_NFkB.csv"), row.names = FALSE)
+  #save ggscatter
+  ggsave(p_scatter_marg, file = paste0(figures_loc, "3_", selected_celltype, "_scatter_marginals.pdf"), width = 7, height = 5)
+}
+```
+
+
+```{r}
+selected_celltype <- "B-cells"
+ celltype_df_filtered <- celltype_df %>%
+    filter(celltype == selected_celltype,
+           sample_id == "P1_postSCTx",
+           !is.na(p_val_adj)) %>%
+    mutate(log10pval = if (!"log10pval" %in% names(.)) -log10(p_val_adj) else log10pval) %>%
+    mutate(significant_genes = if ("significant_genes" %in% names(.)) significant_genes else p_val_adj < sig_thr) %>%
+    mutate(
+      pathway_highlight = ifelse(pathway == "NF-kB", "NF-kB",
+                          ifelse(pathway %in% c("IL6/JAK-STAT3","IFN-γ"), "Other Cytokines",
+                          ifelse(pathway == "IFN-α", "IFN-α Cytokine", "Other"))),
+      pathway_highlight = factor(pathway_highlight,
+                                 levels = c("NF-kB","IFN-α Cytokine","Other Cytokines","Other"))
+    )
+  
+ celltype_df_sig <- celltype_df_filtered %>% 
+        filter(p_val_adj < 0.05,
+         abs(avg_log2FC)>1,
+         ((pct.1>0.1)|(pct.2>0.1)))
+  ## 2) Label a few top NF-kB genes (optional)
+  label_df <- celltype_df_sig %>%
+    filter(pathway_highlight == "NF-kB") %>%
+    slice_max(log10pval, n = 10)
+  
+  ## 3) Main scatter (significant genes only)
+  p_scatter <- ggplot(celltype_df_filtered,
+                      aes(avg_log2FC, log10pval, colour = pathway_highlight)) +
+    geom_point(alpha = 0.75) +
+    ggrepel::geom_text_repel(data = label_df,
+                             aes(label = genename),
+                             box.padding = 0.3, point.padding = 0.2,
+                             size = 3, max.overlaps = 25) +
+    scale_colour_manual(values = pal, drop = FALSE) +
+    geom_vline(xintercept = c(-1, 1), linetype = "dotted", linewidth = 0.3) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dotted", linewidth = 0.3) +
+    theme_classic() +
+    labs(x = "log2 fold change", y = "-log10 adj p-value", colour = "Pathway")
+  stats_sig <- celltype_df_filtered %>%
+    wilcox_test(log10pval ~ pathway_highlight, p.adjust.method = "BH") %>%
+    add_significance() %>%
+    add_xy_position(x = "pathway_highlight", fun = "median")
+  stats_sig_df <- flatten_lists_for_csv(stats_sig)
+
+  
+  
+  ## ---- 3) Effect sizes vs NF-kB (Cohen's d with 95% CI) ----
+  # Reference = NF-kB
+  eff_fc <- celltype_df_filtered %>%
+    cohens_d(avg_log2FC ~ pathway_highlight, ref.group = "NF-kB",ci = TRUE, conf.level = 0.95) %>%
+    filter(group2 != "NF-kB") %>%
+    mutate(metric = "log2FC")
+  
+  eff_sig <- celltype_df_filtered %>%
+    cohens_d(log10pval ~ pathway_highlight, ref.group = "NF-kB",ci = TRUE, conf.level = 0.95) %>%
+    filter(group2 != "NF-kB") %>%
+    mutate(metric = "-log10 adj p")
+  
+  eff_all <- bind_rows(eff_fc, eff_sig)
+## --- 3) Side boxplot (SIGNIFICANT genes only) ---
+p_boxes <- ggboxplot(
+  data   = celltype_df_sig,
+  x      = "pathway_highlight",
+  y      = "avg_log2FC",
+  fill   = "pathway_highlight",
+  palette = pal,                    # named vector you already defined
+  width   = 0.7,
+  add     = "jitter",
+  orientation = "horizontal",
+  add.params = list(size = 0.7, alpha = 0.35)
+) +
+  labs(x = "", y = "log2FC of Sig. DEGs Between Proband Pre and Post Transplant") +
+  theme_classic() +
+  theme(
+    legend.position = "none"
+  ) 
+
+## --- 4) Assemble with legend at the bottom ---
+p_scatter_marg <- (p_scatter / p_boxes) +
+  plot_layout(widths = c(2.6, 1.2), guides = "collect") &
+  theme(legend.position = "bottom", legend.title = element_text(size = 10))
+p_scatter_marg
+```
+
+
+
+```{r}
+pathway_lists <- split(gene2path$gene_symbol, gene2path$pathway)
+
+# map original pretty labels -> safe ascii prefixes for AddModuleScore
+safe_map <- c(
+  "NF-kB"         = "NFkB",
+  "IFN-γ"         = "IFNG",
+  "IFN-α"         = "IFNA",
+  "IL6/JAK-STAT3" = "IL6_JAK_STAT3",
+  "TGF-β"         = "TGFB"
+)
+
+# 1) add module scores one-by-one and rename to "<pretty>_score"
+for (pretty in names(pathway_lists)) {
+  genes <- pathway_lists[[pretty]]
+  safe  <- safe_map[[pretty]]
+  if (is.null(safe)) {
+    # generic cleaning if you have extra pathways
+    safe <- gsub("[^A-Za-z0-9]+","_", pretty)
+  }
+
+  pbmc_analysis <- AddModuleScore(
+    pbmc_analysis,
+    features = list(genes),
+    name = safe  # Seurat will create a column "<safe>1"
+  )
+
+  old_col <- paste0(safe, "1")
+  new_col <- paste0(pretty, "_score")  # keep your pretty label for plotting
+  pbmc_analysis[[new_col]] <- pbmc_analysis[[old_col]]
+  pbmc_analysis[[old_col]] <- NULL
+}
+
+# 2) verify the created columns
+score_cols <- grep("_score$", colnames(pbmc_analysis@meta.data), value = TRUE)
+print(score_cols)
+
+
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+DimPlot(pbmc_analysis, group.by = c("assigned_celltype","carrier_status"),reduction="umap") +
+FeaturePlot(pbmc_analysis, features="NF-kB_score", reduction="umap",order=TRUE)
+```
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+scores <- pbmc_analysis@meta.data %>%
+  dplyr::select(all_of(score_cols), assigned_celltype = assigned_celltype)
+
+#correlate all the scores
+score_cor <- cor(scores[, score_cols], method = "pearson")
+pheatmap(score_cor, display_numbers = TRUE, number_format = "%.2f",
+         main = "pearson Correlation of pathway scores across all cells", #make the correlation plot blue to red
+         color =   colorRampPalette(RColorBrewer::brewer.pal(n = 7, name = "RdYlBu"))(100))
+
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+#filter pbmc_analysis for only Monocytes 
+pbmc_analysis_filt <- subset(pbmc_analysis, subset = assigned_celltype == "Monocytes")
+# e.g., pathway scores across cell types (stacked violins)
+VlnPlot(
+  pbmc_analysis_filt,
+  features = score_cols,          # the "<pretty>_score" columns
+  group.by = "carrier_status",
+  stack = TRUE, flip = TRUE, pt.size = 0
+) + theme_classic() + labs(y = "Module score")
+
+```
+
+```{r}
+if (file.exists(file.path(PROJECT_DIR, "files/3_Supplementary_Table_DEG_Celltype.csv"))){
+  celltype_df <- read.csv(file.path(PROJECT_DIR, "files/3_Supplementary_Table_DEG_Celltype.csv"), row.names = 1)
+}else{
+  # "p_val"             "avg_log2FC"        "pct.1"             "pct.2"             "p_val_adj"        
+#  [6] "log10pval"         "significance"      "genename"          "significant_genes" "celltype"         
+# [11] "sample_id"  
+#create em
+celltype_df <- data.frame(celltype = character(), sample_id = character(), p_val = numeric(), avg_log2FC = numeric(), pct.1 = numeric(), pct.2 = numeric(), p_val_adj = numeric(), log10pval = numeric(), significance = character(), genename = character(), significant_genes = logical())
+for (ident2 in c("P1_postSCTx","MOTHER","BROTHER","FATHER")){
+for (celltype in c("CD4+ T-cells","B-cells","NK cells","CD8+ T-cells","Monocytes")){
+  Idents(pbmc_analysis) <- "blueprint_labels"
+  pbmc_subset <- subset(pbmc_analysis, idents =celltype)
+  Idents(pbmc_subset) <- "sample_id"
+  pbmc_subset_markers <- FindMarkers(pbmc_subset, ident.1 = "P1_preSCTx", ident.2 = ident2,  min.pct = 0.25 , test.use="wilcox_limma")
+  #if pbmc_subset_markers$p_val_adj==0 change to 0.0000000000001
+  pbmc_subset_markers$p_val_adj[pbmc_subset_markers$p_val_adj == 0] <- 0.0000000000001
+  pbmc_subset_markers$log10pval <- -log10(pbmc_subset_markers$p_val_adj)
+   #colour the negative and with p_val_adj > < 0.05 Down and upregulated as up and remaining not sig
+  pbmc_subset_markers$significance <- ifelse(pbmc_subset_markers$p_val_adj < 0.05 & pbmc_subset_markers$avg_log2FC > 0, "Upregulated", ifelse(pbmc_subset_markers$p_val_adj < 0.05 & pbmc_subset_markers$avg_log2FC < 0, "Downregulated", "Not significant"))
+  pbmc_subset_markers$genename <- rownames(pbmc_subset_markers)
+  #sort pbmc_subset_markers by most differentially expressed and find the top and bottom ten most differentially expressed genes
+  pbmc_subset_markers <- pbmc_subset_markers %>% arrange(desc(log10pval))
+  pbmc_subset_markers$significant_genes <- ifelse(pbmc_subset_markers$genename %in% head(pbmc_subset_markers$genename, 30), TRUE, FALSE)
+  pbmc_subset_markers$significant_genes <- ifelse(((pbmc_subset_markers$genename %in% tail(pbmc_subset_markers$genename, 30))|(pbmc_subset_markers$significant_genes==TRUE)), TRUE, FALSE)
+  #plot pbmc_subset_markers avg_log2FC on x -axos and p_val_adj
+   a <- ggscatter(pbmc_subset_markers, x = "avg_log2FC", y = "log10pval", xlab = "log2FC", ylab = "-log10(p-value)", title = paste0(celltype," P1_preSCTx vs ",ident2),color = "significance" , palette = c("pink",  "darkgrey","skyblue") ) # label the top and bottom 20 genes 
+  
+  b <- a +   ggrepel::geom_text_repel(aes(label = if_else(genename %in% pbmc_subset_markers$genename[pbmc_subset_markers$significant_genes==TRUE], genename, "")))
+  #save b to 
+  ggsave(paste0(figures_loc,"3_",celltype,"_" ,ident2,".pdf"), b)
+  #save to list of genes
+  pbmc_subset_markers$celltype <- celltype
+  pbmc_subset_markers$sample_id <- ident2
+  #save pbmc_subset_markers to celltype_df
+  celltype_df <- rbind(celltype_df, pbmc_subset_markers)
+}
+}
+#save celltype_df to <PROJECT_DIR>/files/
+write.csv(celltype_df, file = file.path(PROJECT_DIR, "files/3_Supplementary_Table_DEG_Celltype_NonCarrier_Carrier.csv"))
+}
+# The table read above has no pathway column (it is added in an earlier chunk); add it the same way here
+celltype_df <- celltype_df %>%
+  left_join(gene2path, by = c("genename" = "gene_symbol")) %>%
+  mutate(pathway = if_else(is.na(pathway), "Other", pathway))
+celltype_df$pathway <- factor(celltype_df$pathway,
+                              levels = c("NF-kB", "IFN-γ", "IFN-α", "IL6/JAK-STAT3", "TGF-β", "Other"))
+
+
+for (selected_celltype in c("Monocytes","B-cells","CD4+ T-cells","CD8+ T-cells","NK cells")){
+  ## ---- data (your filter) ----
+  celltype_df_filtered <- celltype_df %>%
+    filter(celltype == selected_celltype,
+           sample_id == "P1_postSCTx",
+           !is.na(p_val_adj)) %>%
+    mutate(log10pval = if (!"log10pval" %in% names(.)) -log10(p_val_adj) else log10pval) %>%
+    mutate(significant_genes = if ("significant_genes" %in% names(.)) significant_genes else p_val_adj < sig_thr) %>%
+    mutate(
+      pathway_highlight = ifelse(pathway == "NF-kB", "NF-kB",
+                          ifelse(pathway %in% c("IL6/JAK-STAT3","IFN-γ"), "Other Cytokines",
+                          ifelse(pathway == "IFN-α", "IFN-α Cytokine", "Other"))),
+      pathway_highlight = factor(pathway_highlight,
+                                 levels = c("NF-kB","IFN-α Cytokine","Other Cytokines","Other"))
+    )
+  
+ celltype_df_sig <- celltype_df_filtered %>% 
+        filter(p_val_adj < 0.05,
+         abs(avg_log2FC)>1,
+         ((pct.1>0.1)|(pct.2>0.1)))
+  ## 2) Label a few top NF-kB genes (optional)
+  label_df <- celltype_df_sig %>%
+    filter(pathway_highlight == "NF-kB") %>%
+    slice_max(log10pval, n = 10)
+  
+  ## 3) Main scatter (significant genes only)
+  p_scatter <- ggplot(celltype_df_filtered,
+                      aes(avg_log2FC, log10pval, colour = pathway_highlight)) +
+    geom_point(alpha = 0.75) +
+    ggrepel::geom_text_repel(data = label_df,
+                             aes(label = genename),
+                             box.padding = 0.3, point.padding = 0.2,
+                             size = 3, max.overlaps = 25) +
+    scale_colour_manual(values = pal, drop = FALSE) +
+    geom_vline(xintercept = c(-1, 1), linetype = "dotted", linewidth = 0.3) +
+        geom_hline(yintercept = -log10(0.05), linetype = "dotted", linewidth = 0.3) +
+    theme_classic() +
+    labs(x = "log2 fold change", y = "-log10 adj p-value", colour = "Pathway")
+  stats_sig <- celltype_df_filtered %>%
+    wilcox_test(log10pval ~ pathway_highlight, p.adjust.method = "BH") %>%
+    add_significance() %>%
+    add_xy_position(x = "pathway_highlight", fun = "median")
+  stats_sig_df <- flatten_lists_for_csv(stats_sig)
+
+  
+  
+  ## ---- 3) Effect sizes vs NF-kB (Cohen's d with 95% CI) ----
+  # Reference = NF-kB
+  eff_fc <- celltype_df_filtered %>%
+    cohens_d(avg_log2FC ~ pathway_highlight, ref.group = "NF-kB",ci = TRUE, conf.level = 0.95) %>%
+    filter(group2 != "NF-kB") %>%
+    mutate(metric = "log2FC")
+  
+  eff_sig <- celltype_df_filtered %>%
+    cohens_d(log10pval ~ pathway_highlight, ref.group = "NF-kB",ci = TRUE, conf.level = 0.95) %>%
+    filter(group2 != "NF-kB") %>%
+    mutate(metric = "-log10 adj p")
+  
+  eff_all <- bind_rows(eff_fc, eff_sig)
+## --- 3) Side boxplot (SIGNIFICANT genes only) ---
+p_boxes <- ggboxplot(
+  data   = celltype_df_sig,
+  x      = "pathway_highlight",
+  y      = "avg_log2FC",
+  fill   = "pathway_highlight",
+  palette = pal,                    # named vector you already defined
+  width   = 0.7,
+  add     = "jitter",
+  orientation = "horizontal",
+  add.params = list(size = 0.7, alpha = 0.35)
+) +
+  labs(x = "", y = "log2FC of Sig. DEGs Between Proband Pre and Post Transplant") +
+  theme_classic() +
+  theme(
+    legend.position = "none"
+  ) 
+
+## --- 4) Assemble with legend at the bottom ---
+p_scatter_marg <- (p_scatter / p_boxes) +
+  plot_layout(widths = c(2.6, 1.2), guides = "collect") &
+  theme(legend.position = "bottom", legend.title = element_text(size = 10))
+
+  #save the eff_all to a csv file and stats_sig
+  write.csv(eff_all, file = paste0(figures_loc, "3_effect_sizes",selected_celltype,"_vs_NFkB.csv"), row.names = FALSE)
+  write.csv(stats_sig_df, file = paste0(figures_loc, "3_stats",selected_celltype,"_significance_vs_NFkB.csv"), row.names = FALSE)
+  #save ggscatter
+  ggsave(p_scatter_marg, file = paste0(figures_loc, "3_", selected_celltype, "_scatter_marginals.pdf"), width = 7, height = 5)
+}
+```
+
+
+
+
+
+```{r}
+Idents(pbmc_analysis) <- "sctype_classification"
+
+if (file.exists(file.path(PROJECT_DIR, "files/4_Supplementary_Table_DEG_Celltyp_NTC.csv"))){
+  celltype_df_sc <- read.csv(file.path(PROJECT_DIR, "files/4_Supplementary_Table_DEG_Celltyp_NTC.csv"), row.names = 1)
+}else{
+  # "p_val"             "avg_log2FC"        "pct.1"             "pct.2"             "p_val_adj"        
+#  [6] "log10pval"         "significance"      "genename"          "significant_genes" "celltype"         
+# [11] "sample_id"  
+#create em
+celltype_df_sc <- data.frame(celltype = character(), sample_id = character(), p_val = numeric(), avg_log2FC = numeric(), pct.1 = numeric(), pct.2 = numeric(), p_val_adj = numeric(), log10pval = numeric(), significance = character(), genename = character(), significant_genes = logical())
+for (ident2 in c("Carrier","Proband")){
+for (celltype in c("B-cells" ,"NK cells","NK cells","Monocytes","CD8+ T-cells")){
+  Idents(pbmc_analysis) <- "assigned_celltype"
+  pbmc_subset <- subset(pbmc_analysis, idents =celltype)
+  Idents(pbmc_subset) <- "carrier_status"
+  pbmc_subset_markers <- FindMarkers(pbmc_subset, ident.1 = "Non-carrier", ident.2 = ident2,  min.pct = 0.25 , test.use="wilcox_limma")
+  #if pbmc_subset_markers$p_val_adj==0 change to 0.0000000000001
+  pbmc_subset_markers$p_val_adj[pbmc_subset_markers$p_val_adj == 0] <- 0.0000000000001
+  pbmc_subset_markers$log10pval <- -log10(pbmc_subset_markers$p_val_adj)
+   #colour the negative and with p_val_adj > < 0.05 Down and upregulated as up and remaining not sig
+  pbmc_subset_markers$significance <- ifelse(pbmc_subset_markers$p_val_adj < 0.05 & pbmc_subset_markers$avg_log2FC > 0, "Upregulated", ifelse(pbmc_subset_markers$p_val_adj < 0.05 & pbmc_subset_markers$avg_log2FC < 0, "Downregulated", "Not significant"))
+  pbmc_subset_markers$genename <- rownames(pbmc_subset_markers)
+  #sort pbmc_subset_markers by most differentially expressed and find the top and bottom ten most differentially expressed genes
+  pbmc_subset_markers <- pbmc_subset_markers %>% arrange(desc(log10pval))
+  pbmc_subset_markers$significant_genes <- ifelse(pbmc_subset_markers$genename %in% head(pbmc_subset_markers$genename, 30), TRUE, FALSE)
+  pbmc_subset_markers$significant_genes <- ifelse(((pbmc_subset_markers$genename %in% tail(pbmc_subset_markers$genename, 30))|(pbmc_subset_markers$significant_genes==TRUE)), TRUE, FALSE)
+  #plot pbmc_subset_markers avg_log2FC on x -axos and p_val_adj
+   a <- ggscatter(pbmc_subset_markers, x = "avg_log2FC", y = "log10pval", xlab = "log2FC", ylab = "-log10(p-value)", title = paste0(celltype," Non-Carrier vs ",ident2),color = "significance" , palette = c("pink",  "darkgrey","skyblue") ) # label the top and bottom 20 genes 
+  
+  b <- a +   ggrepel::geom_text_repel(aes(label = if_else(genename %in% pbmc_subset_markers$genename[pbmc_subset_markers$significant_genes==TRUE], genename, "")))
+  #save b to 
+  ggsave(paste0(figures_loc,"4_",celltype,"_" ,ident2,".pdf"), b)
+  #save to list of genes
+  pbmc_subset_markers$celltype <- celltype
+  pbmc_subset_markers$sample_id <- ident2
+  #save pbmc_subset_markers to celltype_df
+  celltype_df_sc <- rbind(celltype_df_sc, pbmc_subset_markers)
+}
+}
+#save celltype_df to <PROJECT_DIR>/files/
+write.csv(celltype_df_sc, file = file.path(PROJECT_DIR, "files/4_Supplementary_Table_DEG_Celltyp_NTC.csv"))
+}
+
+```
+
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+#add whether the gene is pathway
+celltype_df_sc <- celltype_df_sc %>%
+  left_join(gene2path, by = c("genename" = "gene_symbol"))
+#if NA then set to Other
+celltype_df_sc$pathway[is.na(celltype_df_sc$pathway)] <- "Other"
+for (selected_celltype in c("Monocytes","B-cells","CD4+ T-cells","CD8+ T-cells","NK cells")){
+  ## ---- data (your filter) ----
+  celltype_df_filtered <- celltype_df_sc %>%
+    filter(celltype == selected_celltype,
+           sample_id == "Carrier",
+           !is.na(p_val_adj)) %>%
+    mutate(log10pval = if (!"log10pval" %in% names(.)) -log10(p_val_adj) else log10pval) %>%
+    mutate(significant_genes = if ("significant_genes" %in% names(.)) significant_genes else p_val_adj < sig_thr) %>%
+    mutate(
+      pathway_highlight = ifelse(pathway == "NF-kB", "NF-kB",
+                          ifelse(pathway %in% c("IL6/JAK-STAT3","IFN-γ"), "Other Cytokines",
+                          ifelse(pathway == "IFN-α", "IFN-α Cytokine", "Other"))),
+      pathway_highlight = factor(pathway_highlight,
+                                 levels = c("NF-kB","IFN-α Cytokine","Other Cytokines","Other"))
+    )
+  #if empty then skip
+  if (nrow(celltype_df_filtered) == 0){
+    print(paste0("No data for ", selected_celltype))
+    next
+  }
+ celltype_df_sig <- celltype_df_filtered %>% 
+        filter(p_val_adj < 0.05,
+         abs(avg_log2FC)>1,
+         ((pct.1>0.1)|(pct.2>0.1)))
+  ## 2) Label a few top NF-kB genes (optional)
+  label_df <- celltype_df_sig %>%
+    filter(pathway_highlight == "NF-kB") %>%
+    slice_max(log10pval, n = 10)
+  
+  ## 3) Main scatter (significant genes only)
+  p_scatter <- ggplot(celltype_df_filtered,
+                      aes(avg_log2FC, log10pval, colour = pathway_highlight)) +
+    geom_point(alpha = 0.75) +
+    ggrepel::geom_text_repel(data = label_df,
+                             aes(label = genename),
+                             box.padding = 0.3, point.padding = 0.2,
+                             size = 3, max.overlaps = 25) +
+    scale_colour_manual(values = pal, drop = FALSE) +
+    geom_vline(xintercept = c(-1, 1), linetype = "dotted", linewidth = 0.3) +
+        geom_hline(yintercept = -log10(0.05), linetype = "dotted", linewidth = 0.3) +
+    theme_classic() +
+    labs(x = "log2 fold change", y = "-log10 adj p-value", colour = "Pathway")
+  stats_sig <- celltype_df_filtered %>%
+    wilcox_test(log10pval ~ pathway_highlight, p.adjust.method = "BH") %>%
+    add_significance() %>%
+    add_xy_position(x = "pathway_highlight", fun = "median")
+  stats_sig_df <- flatten_lists_for_csv(stats_sig)
+
+  
+  
+  ## ---- 3) Effect sizes vs NF-kB (Cohen's d with 95% CI) ----
+  # Reference = NF-kB
+  eff_fc <- celltype_df_filtered %>%
+    cohens_d(avg_log2FC ~ pathway_highlight, ref.group = "NF-kB",ci = TRUE, conf.level = 0.95) %>%
+    filter(group2 != "NF-kB") %>%
+    mutate(metric = "log2FC")
+  
+  eff_sig <- celltype_df_filtered %>%
+    cohens_d(log10pval ~ pathway_highlight, ref.group = "NF-kB",ci = TRUE, conf.level = 0.95) %>%
+    filter(group2 != "NF-kB") %>%
+    mutate(metric = "-log10 adj p")
+  
+  eff_all <- bind_rows(eff_fc, eff_sig)
+## --- 3) Side boxplot (SIGNIFICANT genes only) ---
+p_boxes <- ggboxplot(
+  data   = celltype_df_sig,
+  x      = "pathway_highlight",
+  y      = "avg_log2FC",
+  fill   = "pathway_highlight",
+  palette = pal,                    # named vector you already defined
+  width   = 0.7,
+  add     = "jitter",
+  orientation = "horizontal",
+  add.params = list(size = 0.7, alpha = 0.35)
+) +
+  labs(x = "", y = "log2FC of Sig. DEGs Between Proband Pre and Post Transplant") +
+  theme_classic() +
+  theme(
+    legend.position = "none"
+  ) 
+
+## --- 4) Assemble with legend at the bottom ---
+p_scatter_marg <- (p_scatter / p_boxes) +
+  plot_layout(widths = c(2.6, 1.2), guides = "collect") &
+  theme(legend.position = "bottom", legend.title = element_text(size = 10))
+
+  #save the eff_all to a csv file and stats_sig
+  write.csv(eff_all, file = paste0(figures_loc, "4_effect_sizes",selected_celltype,"_vs_NFkB.csv"), row.names = FALSE)
+  write.csv(stats_sig_df, file = paste0(figures_loc, "4_stats",selected_celltype,"_significance_vs_NFkB.csv"), row.names = FALSE)
+  #save ggscatter
+  ggsave(p_scatter_marg, file = paste0(figures_loc, "4_", selected_celltype, "_scatter_marginals.pdf"), width = 7, height = 5)
+}
+```
+
+
+
+
+
+```{r}
+celltype_df$sample_id_celltype <- paste0(celltype_df$sample_id, "_", celltype_df$celltype)
+#pivot_wider only the significant genes  
+celltype_pivot_wider <- celltype_df %>%
+  dplyr::select(genename, avg_log2FC,  sample_id_celltype) %>%
+  pivot_wider(names_from = c(sample_id_celltype), values_from = avg_log2FC)
+#get matrix celltype_pivot_wider
+celltype_pivot_wider_matrix <- as.matrix(celltype_pivot_wider %>% dplyr::select(-genename))
+rownames(celltype_pivot_wider_matrix) <- celltype_pivot_wider$genename
+#drop na celltype_pivot_wider_matrix
+celltype_pivot_wider_matrix <- celltype_pivot_wider_matrix[complete.cases(celltype_pivot_wider_matrix),]
+```
+
+
+
+
+
+
+So the differentially expressed genes signature across proband and family members are consistent. With B-cells showing the most significantly differentially expressed pattern. 
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+pheatmap(celltype_pivot_wider_matrix, cluster_cols = TRUE, cluster_rows=TRUE,show_rownames = FALSE, fontsize = 6,
+         na_col = "grey",  main = "DEGs Relative to Proband")
+
+
+pheatmap(celltype_pivot_wider_matrix[,colnames(celltype_pivot_wider)[grepl("B-cel",colnames(celltype_pivot_wider))]], cluster_cols = TRUE, cluster_rows=TRUE,show_rownames = TRUE, fontsize = 6,
+         na_col = "grey",  main = "DEGs Relative to Proband B-cells")
+
+pheatmap(celltype_pivot_wider_matrix[,colnames(celltype_pivot_wider)[grepl("NK",colnames(celltype_pivot_wider))]], cluster_cols = TRUE, cluster_rows=TRUE,show_rownames = TRUE, fontsize = 6,
+         na_col = "grey",  main = "DEGs Relative to Proband NK-cells")
+
+
+pheatmap(celltype_pivot_wider_matrix[,colnames(celltype_pivot_wider)[grepl("CD4",colnames(celltype_pivot_wider))]], cluster_cols = TRUE, cluster_rows=TRUE,show_rownames = TRUE, fontsize = 6,
+         na_col = "grey",  main = "DEGs Relative to Proband CD4 T-cells")
+
+pheatmap(celltype_pivot_wider_matrix[,colnames(celltype_pivot_wider)[grepl("CD8",colnames(celltype_pivot_wider))]], cluster_cols = TRUE, cluster_rows=TRUE,show_rownames = TRUE, fontsize = 6,
+         na_col = "grey",  main = "DEGs Relative to Proband CD8 T-cells")
+```
+
+Make list of cells found for each patient, and celltype. 
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+Idents(pbmc_analysis) <- "blueprint_labels"
+loc <- file.path(PROJECT_DIR, "results/pseudobulk/")   # per-sample, per-cell-type barcode lists for pseudobulking
+dir.create(loc, recursive = TRUE, showWarnings = FALSE)
+for (celltype in unique(pbmc_analysis$blueprint_labels)){
+  print(celltype)
+  if (is.na(celltype)) {
+      next
+  }
+  for (patient in unique(pbmc_analysis$sample_id)){
+    # print(paste0(patient, " ", celltype))
+    #P1_postSCTx Erythrocytes BROTHER Neutrophils
+    print(paste0(patient, " ", celltype))
+    if ((patient == "P1_preSCTx" & celltype == "Eosinophils") | (patient == "MOTHER" & celltype == "Erythrocytes")| (patient == "FATHER" & celltype == "Erythrocytes")| (patient == "P1_postSCTx" & celltype == "Erythrocytes")| (patient == "BROTHER" & celltype == "Eosinophils")| (patient == "FATHER" & celltype == "Eosinophils") ){
+      next
+    }
+    subset_celltype <- subset(pbmc_analysis, idents = celltype, subset = sample_id == patient)
+    cell_id <- data.frame(name=colnames(subset_celltype))
+    #change celltype - to _
+    celltype_name <- gsub("-", "_", celltype)
+    celltype_name <- gsub(" ", "_", celltype_name)
+    #remove x from colanames cell_id
+    #save as a csv
+    #change -2 to -1
+    cell_id$name <- gsub("-2", "-1", cell_id$name)
+    write.table(cell_id, file = paste0(loc,patient,"_",celltype_name,".csv"),row.names = FALSE,  quote = FALSE,col.names=FALSE, sep=",")
+  }  
+}
+# 
+#write for every patient
+for (patient in unique(pbmc_analysis$sample_id)){
+    print(paste0(patient))
+    subset_celltype <- subset(pbmc_analysis,  subset = sample_id == patient)
+
+    cell_id <- data.frame(name=colnames(subset_celltype))
+    #change celltype - to _
+    celltype_name <- gsub("-", "_", celltype)
+    celltype_name <- gsub(" ", "_", celltype_name)
+    #remove x from colanames cell_id
+    #save as a csv
+    #change -2 to -1
+    cell_id$name <- gsub("-2", "-1", cell_id$name)
+    write.table(cell_id, file = paste0(loc,patient,".csv"),row.names = FALSE,  quote = FALSE,col.names=FALSE, sep=",")
+  }
+
+#  
+```
+
+
+Calculate cluster specific markers for sample and carrier status.
+```{r}
+Idents(pbmc_analysis) <- "blueprint_labels"
+#subset for celltype 
+#initalise a dataframe 
+#if the file exists then import it 
+if (file.exists(file.path(PROJECT_DIR, "files/r_analysis/4_pbmc_subset_markers_full.csv"))){
+  pbmc_subset_markers_full <- read.csv(file.path(PROJECT_DIR, "files/r_analysis/4_pbmc_subset_markers_full.csv"), row.names = 1)
+  pbmc_subset_markers_full_sample_name <- read.csv(file.path(PROJECT_DIR, "files/r_analysis/4_pbmc_subset_markers_full_sample_name.csv"), row.names = 1)
+}else{
+
+pbmc_subset_markers_full <- data.frame()
+pbmc_subset_markers_full_sample_name <- data.frame()
+for (celltype in unique(pbmc_analysis$blueprint_prunedlabels)) {
+  #cif celltype is NA skip
+  if ((is.na(celltype) )|(celltype == "Eosinophils")|(celltype == "Neutrophils") ){
+    next
+  }
+ print(celltype)
+pbmc_subset <- subset(pbmc_analysis, idents = celltype)
+Idents(pbmc_subset) <- "family_member"
+pbmc_subset_markers <- FindAllMarkers(pbmc_subset,only.pos = FALSE, min.pct = 0.25, logfc.threshold = 0.25, test.use="wilcox_limma")
+#add celltype column to pbmc_subset_marker
+pbmc_subset_markers$celltype <- celltype
+rownames(pbmc_subset_markers) <- NULL
+pbmc_subset_markers <- as.data.frame(pbmc_subset_markers)
+
+#add datatable to pbmc_subset_markers_full 
+pbmc_subset_markers_full <- rbind(pbmc_subset_markers_full, pbmc_subset_markers)
+#samplename
+Idents(pbmc_subset) <- "sample_id"
+pbmc_subset_markers_sample_name <- FindAllMarkers(pbmc_subset,only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+#add celltype column to pbmc_subset_marker
+pbmc_subset_markers_sample_name$celltype <- celltype
+rownames(pbmc_subset_markers_sample_name) <- NULL
+pbmc_subset_markers_sample_name <- as.data.frame(pbmc_subset_markers_sample_name)
+#add datatable to pbmc_subset_markers_full
+pbmc_subset_markers_full_sample_name <- rbind(pbmc_subset_markers_full_sample_name, pbmc_subset_markers_sample_name)
+}
+#save pbmc_subset_markers_full
+write.csv(pbmc_subset_markers_full, file = file.path(PROJECT_DIR, "files/r_analysis/4_pbmc_subset_markers_full.csv"))
+write.csv(pbmc_subset_markers_full_sample_name, file = file.path(PROJECT_DIR, "files/r_analysis/4_pbmc_subset_markers_full_sample_name.csv")) }
+
+```
+
+Plot celltype specific markers
+
+```{r}
+#pivot_wider only the significant genes  
+pbmc_subset_markers_full_sample_name$sample_id_celltype <- paste0(pbmc_subset_markers_full_sample_name$cluster, "_", pbmc_subset_markers_full_sample_name$celltype)
+
+celltype_pivot_wider <- pbmc_subset_markers_full_sample_name %>% filter(p_val_adj < 0.05) %>%
+  dplyr::select(gene, avg_log2FC,  sample_id_celltype) %>%
+  pivot_wider(names_from = c(sample_id_celltype), values_from = avg_log2FC)
+#get matrix celltype_pivot_wider
+celltype_pivot_wider_matrix <- as.matrix(celltype_pivot_wider %>% dplyr::select(-gene))
+rownames(celltype_pivot_wider_matrix) <- celltype_pivot_wider$gene
+#drop na celltype_pivot_wider_matrix
+celltype_pivot_wider_matrix <- celltype_pivot_wider_matrix[complete.cases(celltype_pivot_wider_matrix),]
+```
+
+
+The dot plot below visualizes the top 5 highly variable marker genes identified across individual patient profiles:
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+Idents(pbmc_analysis) <- "family_member"
+pbmc_marker_subset_markers <- FindAllMarkers(pbmc_analysis, min.pct = 0.25, logfc.threshold = 0.25)
+top5 <- pbmc_marker_subset_markers %>% group_by(cluster) %>% top_n(n = 5, wt = avg_log2FC)
+to_plot <- unique(top5$gene)
+plot <- DotPlot(pbmc_analysis , features = to_plot, group.by = "family_member") + #rotate the xlabels 90
+theme(axis.text.x = element_text(angle = 90, hjust = 1)) + coord_flip() +
+labs(title = paste0("Top 5 markers for each patient "))
+plot
+
+```

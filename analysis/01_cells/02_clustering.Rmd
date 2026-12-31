@@ -1,0 +1,671 @@
+---
+title: "1.2 Quality control, clustering and UMAP"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+  toc: true
+  html_notebook: null
+toc_depth: 2
+number_sections: true
+fig_caption: true
+fig_width: 6
+fig_height: 4
+keep_tex: true
+latex_engine: xelatex
+---
+
+```{r project-dir, include=FALSE}
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+source(file.path(PROJECT_DIR, "analysis/shared/palettes.R"))   # shared figure colours
+```
+
+
+
+This html document is to perform clustering and UMAP analysis on the demultiplexed samples. It assigns celltype assignment.
+
+## Cohort Initialization and Variable Gene Exclusions
+In this stage of the pipeline, the fully demultiplexed Seurat object is imported alongside an external reference list of known immunoglobulin heavy-chain (igh) genes. To prevent downstream dimensionality reduction and clustering choices from being overdriven by hypervariable, donor-specific immune receptor assemblies (which can mask underlying cell type identities), all matching igh feature names are systematically filtered out of the matrix prior to scaling.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(celldex)
+library(Seurat)
+library(SingleR)
+library(pheatmap)
+library(viridis)
+library(openxlsx)
+library(dplyr)
+library(ggpubr)
+library(FNN)
+library(tidyr)
+library(scCustomize)
+library(knitr)
+
+pal1 <- c("#1f78b4","#80b643", "#dbb03b", "#33a9dc","#00c100", "#82d7e2",  "#c73558","#de8a93","#94e2e9", "#5dc1b4", "#95dfc9", "#bca3ec", "#f9b1c0", "#e2b1a2", "#ea6996", "#ddc15e",   "#b3735a" )
+pal2 <- c("#1f78b4",   "#33a02c",  "#ff7f00",   "#6a3d9a",  "#e31a1c",  "#a6cee3",  "#b2df8a",  "#fdbf6f",  "#cab2d6",  "#fb9a99",  "#ffff99",  "#8dd3c7",  "#d9d9d9",  "#f781bf",  "#999999",  "#bc80bd",  "#ccebc5")
+pal3 <- c("#FC8B9F","#89B432","#645AA4","#F6E6BD", "#EE5A5A", "#315A7B", "#31573F", "#DE73CD", "#81B9E5","#F7A5A7", "#801E1E", "#FF8B00", "#FFB300", "#FFDA00", "#A3D8E0" )
+
+# Read data resources
+igh_genes <- read.table(file.path(PROJECT_DIR, "files/igh_genes.txt"), quote="\"", comment.char="")
+pbmc10k <- readRDS(file.path(PROJECT_DIR, "files/r_analysis/pbmc10k.rds"))
+figures_loc <- file.path(PROJECT_DIR, "results/figures/")
+
+# Generate raw initial demographic summary
+supptabletwo <- pbmc10k@meta.data %>% 
+  group_by(sample_id, family_member, carrier_status) %>% 
+  summarise(n_pre_filtering = n(), .groups = 'drop') %>% 
+  as.data.frame()
+
+# Print clean initial summary table
+knitr::kable(supptabletwo, 
+             caption = "Initial Cell Counts Prior to Filtering", 
+             col.names = c("Sample Name", "Family Member", "Carrier Status", "Initial Cells"),
+             align = "llcc")
+
+```
+
+## Quality control checks
+
+Run through quality control checks. First find 2000 most variable genes and T PCA calculation. The Elbow plot shows the number of dimensions so that we can decide the number of PCAs to contribute towards the UMAP
+
+```{r}
+#confirm absolutely no igh genes are present in the dataset 
+#filter out igh genes 
+print(dim(pbmc10k))
+pbmc10k <- subset(pbmc10k, features = rownames(pbmc10k)[!rownames(pbmc10k) %in% igh_genes$V1])
+# print(dim(pbmc10k))
+#save rownames(pbmc10k)
+print(length(rownames(pbmc10k)[!rownames(pbmc10k) %in% igh_genes$V1]))
+```
+
+
+## Technical Batch Integration
+To isolate authentic biological signal from variance induced by technical handling and independent sequencing runs, a batch correction step is performed. The architecture is configured to dynamically execute chosen methods such as **Harmony**, **RPCA**, or **CCA**.
+
+By splitting the global dataset by processing `batch` identifiers, the script computes anchor alignments across the individual layers, integrating the components into a harmonized dimensional landscape while preserving donor-specific structural architecture.
+
+```{r}
+
+#choose  file based on the integration method RPCAIntegration or CCAIntegration
+# integration_method <- "CCAIntegration"
+# integration_method <- "RPCAIntegration" #prioritises bio
+integration_method <- "HarmonyIntegration" #prioritises bio
+
+reduction_name<- ifelse(integration_method=="HarmonyIntegration", "integrated.harmony", ifelse(integration_method=="RPCAIntegration","integrated.rpca","integrated.cca" ))
+integrated_name <- ifelse(integration_method=="HarmonyIntegration", "pbmc10k_test_harmony.rds", ifelse(integration_method=="RPCAIntegration","pbmc10k_test_rpca.rds","pbmc10k_test_cca.rds" ) ) 
+if (file.exists(integrated_name)){
+    print(paste0(integration_method, " already ran.. loading object"))
+  pbmc10k <- readRDS(integrated_name)
+}else{
+  DefaultAssay(pbmc10k) <- "RNA"
+
+  pbmc10k <- NormalizeData(pbmc10k)
+  pbmc10k <- FindVariableFeatures(pbmc10k, selection.method = "vst", nfeatures = 2000)
+  pbmc10k <- ScaleData(pbmc10k)
+  pbmc10k <- RunPCA(pbmc10k, verbose = FALSE)
+  pbmc10k <- FindNeighbors(pbmc10k, dims = 1:30)
+  pbmc10k <- FindClusters(pbmc10k, resolution = 0.4, verbose = TRUE, random.seed=11, algorithm = 4, method="igraph")
+  plot <- ElbowPlot(pbmc10k,ndims = 50)
+  ggsave(paste0(figures_loc,"2_pre_mergeelbowplot.pdf"), plot)
+  pbmc10k <- RunUMAP(pbmc10k, dims = 1:30,reduction.name = "umap.unintegrated")
+  pbmc10k_list <- pbmc10k
+  # pbmc10k_test_list <- SplitObject(pbmc10k_test, split.by = "batch")
+  pbmc10k_list[["RNA"]] <- split(pbmc10k_list[["RNA"]], f = pbmc10k_list$batch)
+
+  pbmc10k_test <- IntegrateLayers(object = pbmc10k_list, method = integration_method, orig.reduction = "pca", new.reduction = reduction_name , verbose=TRUE)
+  pbmc10k <- JoinLayers(pbmc10k_test)
+  #save the pbmc10k_test_rpca
+  saveRDS(pbmc10k, integrated_name)
+}
+```
+
+## Dimensionality Reduction, Clustering, and Cell Cycle Scoring
+Following batch integration, global expression matrices are normalized, the top 2,000 highly variable features are calculated via variance-stabilizing transformation (`vst`), and data scales are centered. Linear dimensionality reduction is calculated through Principal Component Analysis (PCA).
+To monitor metabolic variance or proliferation-driven biases, individual cells are scored using standard cellular marker pools across $S$ and $G_2M$ cell-cycle checkpoints. Non-linear embedding representations are generated through Uniform Manifold Approximation and Projection (UMAP) to map individual clusters in a low-dimensional layout.
+
+```{r}
+
+pbmc10k <- NormalizeData(pbmc10k)
+pbmc10k <- FindVariableFeatures(pbmc10k, selection.method = "vst", nfeatures = 2000)
+pbmc10k <- ScaleData(pbmc10k)
+pbmc10k <- RunPCA(pbmc10k, verbose = FALSE)
+pbmc10k <- FindNeighbors(pbmc10k, dims = 1:30)
+pbmc10k <- FindClusters(pbmc10k, resolution = 0.4, verbose = FALSE, algorithm = 4, method="igraph", random.seed=11)
+plot <- ElbowPlot(pbmc10k,ndims = 50)
+pbmc10k <- RunUMAP(pbmc10k, dims = 1:25,reduction.name = "umap")
+s.genes <- cc.genes$s.genes
+g2m.genes <- cc.genes$g2m.genes
+
+pbmc10k <- CellCycleScoring(pbmc10k, s.features = s.genes, g2m.features = g2m.genes, set.ident = TRUE)
+pbmc10k <- RunPCA(pbmc10k, features = c(s.genes, g2m.genes), approx=FALSE)
+
+ggsave(paste0(figures_loc,"2_elbowplot.pdf"), plot)
+
+```
+
+
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+DimPlot(pbmc10k, reduction = "umap.unintegrated", group.by = c("family_member"))
+
+
+```
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+DimPlot(pbmc10k, reduction = reduction_name, group.by = c("family_member"))
+
+```
+
+```{r, fig.width=24, fig.height=5, fig.align='center', out.width='95%'}
+
+DimPlot(pbmc10k, reduction = "umap", group.by = c("family_member","Phase"))
+
+```
+
+
+
+Plot heatmap of the top genes contributing to PC1. 
+
+
+```{r, fig.width=12, fig.height=10, fig.align='center', out.width='95%'}
+plot <- DimHeatmap(pbmc10k, dims = 1, cells = 500, balanced = TRUE, fast = FALSE)
+ggsave(paste0(figures_loc,"2_dim_heatmap.pdf"), plot)
+plot
+
+```
+  
+```{r, fig.width=12, fig.height=10, fig.align='center', out.width='95%'}
+plot <- DimHeatmap(pbmc10k, dims = 1:6, cells = 500, balanced = TRUE, fast = FALSE)
+ggsave(paste0(figures_loc,"2_dim_heatmap_dim6.pdf"), plot)
+plot
+```
+
+
+Plot quality control of mitochondrial percentage, number of genes per cell and number of UMIs per cell.
+
+```{r, fig.width=12, fig.height=10, fig.align='center', out.width='95%'}
+# The [[ operator can add columns to object metadata. This is a great place to stash QC stats
+pbmc10k[["percent.mt"]] <- PercentageFeatureSet(pbmc10k, pattern = "^MT-")
+# Visualize QC metrics as a violin plot
+#set identift for each sample
+Idents(pbmc10k) <- "family_member"
+#plot violin plot for each sample with ggviolin 
+plot1 <- ggviolin(pbmc10k@meta.data, x = "family_member", y = "percent.mt", fill = "family_member",
+          xlab = "Sample", ylab = "Percent MT", title = "Mitochondrial content by sample",
+         add="boxplot", #roate labels 90degrees
+         orientation = "vertical",add.params = list(fill = "white"))+ rotate_x_text(45)  #put a line at y=10
+plot1+ geom_hline(yintercept = 10, linetype = "dashed", color = "grey")
+  #`nFeature_RNA` > 200 &`percent.mt` < 10 & nCount_RNA > 1000) 
+
+
+```
+
+Plot quality control of mitochondrial percentage, number of genes per cell and number of UMIs per cell.
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+
+  #`nFeature_RNA` > 200 &`percent.mt` < 10 & nCount_RNA > 1000) 
+#repeat for nFeature_RNA and nCount_RNA 
+plot2 <- ggviolin(pbmc10k@meta.data, x = "family_member", y = "nFeature_RNA", fill = "family_member",
+          xlab = "Sample", ylab = "Number of genes per cell", title = "Number of genes per cell  by sample",
+         add="boxplot", #roate labels 90degrees
+         orientation = "vertical",add.params = list(fill = "white"))+ rotate_x_text(45)   
+
+
+plot2 + geom_hline(yintercept = 400, linetype = "dashed", color = "grey")
+
+
+```
+
+
+Plot quality control of mitochondrial percentage, number of genes per cell and number of UMIs per cell.
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+
+
+plot3 <- ggviolin(pbmc10k@meta.data, x = "family_member", y = "nCount_RNA", fill = "family_member",
+          xlab = "Sample", ylab = "Total Number of UMIs per Cell", title = "nCount_RNA content by sample",
+         add="boxplot", #roate labels 90degrees
+         orientation = "vertical",add.params = list(fill = "white"))+ rotate_x_text(45) 
+plot3 +
+  geom_hline(yintercept = 1000, linetype = "dashed", color = "grey")
+
+```
+
+
+QC Histogram 
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+QC_Histogram(seurat_object = pbmc10k, features = "percent.mt", low_cutoff = 15)
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+QC_Plot_UMIvsGene(seurat_object = pbmc10k, meta_gradient_name = "percent.mt", low_cutoff_gene = 400, low_cutoff_UMI = 1000, high_cutoff_UMI=55000 , high_cutoff_gene=6500, x_axis_label = "UMIs per Cell", y_axis_label = "Genes per Cell")
+
+
+```
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+
+a <- QC_Plot_UMIvsGene(seurat_object = pbmc10k, meta_gradient_name = "percent.mt",  low_cutoff_gene = 400, low_cutoff_UMI = 1000, high_cutoff_UMI=55000 , high_cutoff_gene=6500 , meta_gradient_low_cutoff = 20,x_axis_label = "UMIs per Cell", y_axis_label = "Genes per Cell")
+
+a
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+
+a <- QC_Plot_GenevsFeature(seurat_object = pbmc10k, feature1 = "percent.mt", low_cutoff_gene = 400,
+    high_cutoff_gene = 6500, high_cutoff_feature=15)
+a
+```
+
+## Comprehensive Post-Filtering Quality Control Summaries
+Remove high mitochondrial expression, low nCount RNA and nFeature.
+
+Unsupervised groupings are aggressively checked against high mitochondrial transcript ratios ($\ge 15\%$) along with abnormal library sizes or minimal feature metrics to eliminate low-quality, apoptotic, or broken droplets.
+
+Cells are filtered based on three primary structural metrics: unique gene counts (nFeature_RNA), total molecule counts (nCount_RNA), and mitochondrial transcript percentages (percent.mt). Droplets exhibiting low unique gene signatures (< 1000) or depressed total UMI library sizes (< 400) are purged to eliminate ambient background RNA and empty droplets. Conversely, cells expressing extreme outliers on the upper tail (> 55000 UMIs or > 6500 features) are excluded to minimize multi-cell co-encapsulation events (multiplets or doublets). Finally, a maximum threshold of 15% is set for mitochondrial gene expression to eliminate dying or apoptotic cells whose cytoplasmic transcript membranes have ruptured.
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+#remove pbmc10k samples negative and doublet with sample name 
+pbmc10k <- subset(pbmc10k , subset = sample_id != "Negative")
+pbmc10k <- subset(pbmc10k , subset = sample_id != "Doublet")
+#calculate QC metrics
+#filter for low mitochondrial count and high gene count
+dim(pbmc10k)
+pbmc10k <- subset(pbmc10k, subset = `nFeature_RNA` > 1000 &`percent.mt` < 15 & nCount_RNA > 400 & nCount_RNA < 55000 & nFeature_RNA < 6500)
+dim(pbmc10k)
+
+a <- FeatureScatter(pbmc10k, feature1 = "nCount_RNA", feature2 = "percent.mt")
+a
+
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+a <- FeatureScatter(pbmc10k, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+a
+```
+
+
+
+Create a table that shows the number of cells per sample and the number of cells per cluster.
+```{r}
+supptabletwo_filtered <- pbmc10k@meta.data %>% ungroup() %>%
+  group_by(sample_id, family_member, carrier_status) %>% 
+  summarise(n_post_filtering = n(), .groups = 'drop') %>% as.data.frame()
+
+# Merge into a single summary layout
+supptabletwo_combined <- merge(supptabletwo, supptabletwo_filtered, by=c("sample_id","family_member","carrier_status"))
+
+# Export complete summary dataset 
+write.xlsx(supptabletwo_combined, "supptabletwo.xlsx")
+
+# Render as a clean table
+knitr::kable(supptabletwo_combined,
+             caption = "Supplementary Table 2: Comparative Cell Count Filter Profiles",
+             col.names = c("Sample Name", "Family Member", "Carrier Status", "Pre-Filtering Cells", "Post-Filtering Cells"),
+             align = "llccc")
+```
+
+## Reference-Based Phenotypic Assignment via SingleR
+Unbiased automated annotation assignments are mapped onto single-cell matrices using the `SingleR` framework leveraging bulk RNA reference vectors from the **Blueprint/Encode** project resource. Cellular profile mappings are generated across two resolution paradigms: a global structural classification architecture (**Main** labels) and an isolated high-resolution phenotypic categorization index (**Fine-Grained** labels).
+
+
+
+```{r}
+ref <- celldex::BlueprintEncodeData()
+ref
+```
+
+Assign cell type to each cell using Single R using the reference.
+
+```{r}
+test_assay <- GetAssayData(pbmc10k)
+
+test_assay <- GetAssayData(pbmc10k)
+
+if (file.exists(file.path(PROJECT_DIR, "files/r_analysis/pred.rds"))){
+  pred <- readRDS(file.path(PROJECT_DIR, "files/r_analysis/pred.rds")) 
+} else {
+  pred <- SingleR(test=test_assay, ref=ref, labels=ref$label.main)
+  saveRDS(pred, file.path(PROJECT_DIR, "files/r_analysis/pred.rds"))
+}
+
+# This now executes regardless of whether the file was loaded or generated fresh:
+df_pred <- as.data.frame(table(pred$labels))
+colnames(df_pred) <- c("Predicted Label", "Cell Count")
+
+knitr::kable(df_pred, 
+             caption = "Distribution of Predicted Main Labels", 
+             align = "c")
+```
+
+```{r}
+if (file.exists(file.path(PROJECT_DIR, "files/r_analysis/pred_fine.rds"))){
+  pred_fine <- readRDS(file.path(PROJECT_DIR, "files/r_analysis/pred_fine.rds"))
+} else {
+  pred_fine <- SingleR(test=test_assay, ref=ref, labels=ref$label.fine)
+  saveRDS(pred_fine, file.path(PROJECT_DIR, "files/r_analysis/pred_fine.rds"))
+}
+
+# Pulling out of the conditional branch:
+df_pred_fine <- as.data.frame(table(pred_fine$labels))
+colnames(df_pred_fine) <- c("Fine Predicted Label", "Cell Count")
+
+knitr::kable(df_pred_fine, 
+             caption = "Distribution of Fine-Grained Predicted Labels", 
+             align = "c")
+
+
+```
+
+
+Add the values to show the final number of cells.
+
+```{r}
+supptable_main <- pred %>% as.data.frame() %>%
+  group_by(labels, pruned.labels) %>% 
+  summarise(n_post_filtering = n(), .groups = 'drop') %>% 
+  as.data.frame() 
+
+# Save to Excel
+write.xlsx(supptable_main, "supptablethree_main.xlsx")
+
+# Format column names for display
+colnames(supptable_main) <- c("Main Label", "Pruned Label", "Cell Count (Post-Filtering)")
+
+# Print knitr table
+knitr::kable(supptable_main, 
+             caption = "Supplementary Table 3 (Main): Label Filtering Summary", 
+             align = "llc")
+
+# ==========================================
+# 2. Fine Predictions (Supplementary Table 3)
+# ==========================================
+supptable_fine <- pred_fine %>% as.data.frame() %>%
+  group_by(labels, pruned.labels) %>% 
+  summarise(n_post_filtering = n(), .groups = 'drop') %>% 
+  as.data.frame() 
+
+# Save to Excel
+write.xlsx(supptable_fine, "supptablethree_fine.xlsx")
+
+# Format column names for display
+colnames(supptable_fine) <- c("Fine Label", "Pruned Label", "Cell Count (Post-Filtering)")
+
+# Print knitr table
+knitr::kable(supptable_fine, 
+             caption = "Supplementary Table 3 (Fine): Fine-Grained Label Filtering Summary", 
+             align = "llc")
+```
+
+Plot heatmap of score and type. The confidence is based on whether the score is high or low 
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+plotScoreHeatmap(pred, annotation_colors = list(Labels = cols_for(pred$labels, celltype_cols)))
+```
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+plotScoreHeatmap(pred_fine)
+```
+
+Plot heatmap showing the assignment of clusters to celltype.
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+#check the order of the pred.labels matchs pbmc10k cellbarcodes
+print(sum(rownames(pred)!=colnames(pbmc10k)))
+#add pred into pbmc 10k#checkt hat the order of the pre
+pbmc10k <- AddMetaData(pbmc10k, pred$labels, col.name = "blueprint_labels")
+pbmc10k <- AddMetaData(pbmc10k, pred$pruned.labels, col.name = "blueprint_prunedlabels")
+pbmc10k <- AddMetaData(pbmc10k, pred_fine$labels, col.name = "blueprintfine_labels")
+pbmc10k <- AddMetaData(pbmc10k, pred_fine$pruned.labels, col.name = "blueprintfine_prunedlabels")
+tab <- table( Cluster=pbmc10k$blueprint_labels,Assigned=pbmc10k$seurat_clusters)
+
+# Adding a pseudo-count of 10 to avoid strong color jumps with just 1 cell.
+pheatmap(log2(tab+10))
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+tab <- table( Cluster=pbmc10k$blueprintfine_labels,Assigned=pbmc10k$seurat_clusters)
+pheatmap(log2(tab+10))
+```
+
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%', include=FALSE}
+#plot UMAP showing blueprint labels and samples
+DimPlot(pbmc10k,reduction="umap" , group.by = "blueprint_labels", label = FALSE, pt.size=0.9, alpha = 0.75) +
+  ggtitle("Labels of Celltype")
+# DimPlot(pbmc10k,reduction="umap" ,group.by = "sample_id", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Sample Name")
+# DimPlot(pbmc10k, reduction="umap" ,group.by = "family_member", label = FALSE, pt.size=0.9, alpha = 0.75)+
+#   ggtitle("Familial Relations")
+# DimPlot(pbmc10k, reduction="umap" ,group.by = "carrier_status", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Carrier Status")
+# DimPlot(pbmc10k,reduction="umap" , group.by = "blueprintfine_labels", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Labels of Celltype Fine")
+# DimPlot(pbmc10k,reduction="umap" , group.by = "Phase", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Labels of Phase")
+#plot UMAP showing blueprint labels and samples
+# DimPlot(pbmc10k,reduction="umap" , group.by = "blueprint_labels", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Labels of Celltype")
+# DimPlot(pbmc10k,reduction="umap" ,group.by = "sample_id", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Sample Name")
+# DimPlot(pbmc10k, reduction="umap" ,group.by = "family_member", label = FALSE, pt.size=0.9, alpha = 0.75)+
+#   ggtitle("Familial Relations")
+# DimPlot(pbmc10k, reduction="umap" ,group.by = "carrier_status", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Carrier Status")
+# DimPlot(pbmc10k,reduction="umap" , group.by = "blueprintfine_labels", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Labels of Celltype Fine")
+# DimPlot(pbmc10k,reduction="umap" , group.by = "Phase", label = FALSE, pt.size=0.9, alpha = 0.75) +
+#   ggtitle("Labels of Phase")
+```
+
+
+
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+#create new metadata label combining sample_id and blueprint_prunedlabels
+pbmc10k <- AddMetaData(pbmc10k, paste0(pbmc10k$sample_id, "_", pbmc10k$blueprint_prunedlabels), col.name="sample_id_celltype")
+pbmc10k <-  AddMetaData(pbmc10k, paste0(pbmc10k$family_member, "_", pbmc10k$blueprint_prunedlabels), col.name="carrierstatus_celltype")
+Idents(pbmc10k) <- "sample_id_celltype"
+plot <- DimPlot(pbmc10k, reduction = "pca", group.by = "sample_id")
+ggsave(paste0(figures_loc,"2_pca_sample_name.pdf"), plot)
+# plot
+plot <- DimPlot(pbmc10k, reduction = "pca", group.by = "blueprint_labels")
+ggsave(paste0(figures_loc,"2_pca_celltype.pdf"), plot)
+plot
+```
+
+## Neighborhood Label Smoothing Optimization
+To eliminate random assignment noise or localized single-cell mapping dropouts, individual labels are regularized inside the integrated UMAP geometric space. Transfer anchors are computed through reciprocal PCA approaches, defining modular clusters via Louvain-Leiden optimization loops.
+
+Using a $k$-Nearest Neighbors ($k\text{-NN}$) lookup mapping algorithm based on coordinated distance paths ($k=10$), transient outlier assignments are regularized. Isolated individual cellular labels are replaced with the dominant phenotypic consensus of their local spatial neighbors, creating consistent clustering definitions.
+
+
+```{r}
+#rename blueprint_labels to blueprint_labels_old
+#repeat with blueprintfine_labels\ "blueprintfine_labels")
+pbmc10k@meta.data$blueprint_labels_old <- pbmc10k@meta.data$blueprint_labels
+
+# 1. Ensure reference has proper identities
+Idents(pbmc10k) <- "blueprint_labels_old"
+
+# 2. Find anchors between reference and query (pooled)
+anchors <- FindTransferAnchors(reference = pbmc10k, query = pbmc10k, 
+                               dims = 1:12,  # or whatever dims you used for PCA
+                               reduction = "rpca")  
+
+
+# 3. Transfer cell type annotations
+transfer_result <- TransferData(anchorset = anchors, 
+                                refdata = pbmc10k$blueprint_labels_old,  # labels from reference
+                                dims = 1:12)
+#pooled remove the predicted.id from pooled
+for (colname in colnames(pbmc10k@meta.data)) {
+  #if it contains score or predicted then assign as null
+  if (grepl("score1|sctype",colname)){
+    print(colname)
+    # pooled@meta.data[[colname]] <- NULL
+  }
+}
+
+pbmc10k <- AddMetaData(pbmc10k, metadata = transfer_result)
+#calculate clusters again 
+pbmc10k <- FindClusters(pbmc10k, 
+ resolution = 0.3, algorithm = 3, random.seed = 11,
+ cluster.name="leiden",group.singletons=FALSE)
+
+# 2. For each cluster, find the most dominant assigned celltype
+dominant_celltype_per_cluster <- pbmc10k@meta.data %>%
+  group_by(leiden, predicted.id) %>%
+  summarise(Count = n()) %>%
+  mutate(Proportion = Count / sum(Count)) %>%
+  arrange(leiden, desc(Proportion)) %>%
+  slice_head(n = 1) %>%
+  ungroup()
+
+# 3. Map dominant cell type back to clusters (if you want to relabel cells)
+pbmc10k$raw_assigned_celltype <- plyr::mapvalues(
+  pbmc10k$leiden,
+  from = dominant_celltype_per_cluster$leiden,
+  to = as.character(dominant_celltype_per_cluster$predicted.id)
+)
+k <- 10
+umap_coords <- Embeddings(pbmc10k, "umap")
+neighbors <- get.knn(umap_coords, k = k)$nn.index
+
+original_labels <- pbmc10k$raw_assigned_celltype
+smoothed_labels <- sapply(1:nrow(neighbors), function(i) {
+  neighbor_labels <- original_labels[neighbors[i,]]
+  names(sort(table(neighbor_labels), decreasing = TRUE))[1]
+})
+
+pbmc10k$blueprint_labels <- smoothed_labels
+```
+
+```{r}
+#repeat with blueprintfine_labels\ "blueprintfine_labels")
+pbmc10k@meta.data$blueprintfine_labels_old <- pbmc10k@meta.data$blueprintfine_labels
+
+# 1. Ensure reference has proper identities
+Idents(pbmc10k) <- "blueprintfine_labels_old"
+
+# 2. Find anchors between reference and query (pooled)
+anchors <- FindTransferAnchors(reference = pbmc10k, query = pbmc10k, 
+                               dims = 1:12,  # or whatever dims you used for PCA
+                               reduction = "rpca")  
+
+
+# 3. Transfer cell type annotations
+transfer_result <- TransferData(anchorset = anchors, 
+                                refdata = pbmc10k$blueprintfine_labels_old,  # labels from reference
+                                dims = 1:12)
+#pooled remove the predicted.id from pooled
+for (colname in colnames(pbmc10k@meta.data)) {
+  #if it contains score or predicted then assign as null
+  if (grepl("score1|sctype",colname)){
+    print(colname)
+    # pooled@meta.data[[colname]] <- NULL
+  }
+}
+
+pbmc10k <- AddMetaData(pbmc10k, metadata = transfer_result)
+#calculate clusters again 
+pbmc10k <- FindClusters(pbmc10k, 
+ resolution = 0.3, algorithm = 3, random.seed = 11,
+ cluster.name="leiden",group.singletons=FALSE)
+
+# 2. For each cluster, find the most dominant assigned celltype
+dominant_celltype_per_cluster <- pbmc10k@meta.data %>%
+  group_by(leiden, predicted.id) %>%
+  summarise(Count = n()) %>%
+  mutate(Proportion = Count / sum(Count)) %>%
+  arrange(leiden, desc(Proportion)) %>%
+  slice_head(n = 1) %>%
+  ungroup()
+
+# 3. Map dominant cell type back to clusters (if you want to relabel cells)
+pbmc10k$raw_assigned_celltype <- plyr::mapvalues(
+  pbmc10k$leiden,
+  from = dominant_celltype_per_cluster$leiden,
+  to = as.character(dominant_celltype_per_cluster$predicted.id)
+)
+k <- 10
+umap_coords <- Embeddings(pbmc10k, "umap")
+neighbors <- get.knn(umap_coords, k = k)$nn.index
+
+original_labels <- pbmc10k$raw_assigned_celltype
+smoothed_labels <- sapply(1:nrow(neighbors), function(i) {
+  neighbor_labels <- original_labels[neighbors[i,]]
+  names(sort(table(neighbor_labels), decreasing = TRUE))[1]
+})
+
+pbmc10k$blueprintfine_labels <- smoothed_labels
+```
+
+
+
+
+
+
+
+
+```{r, fig.width=24, fig.height=10, fig.align='center', out.width='95%'}
+plot1 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("family_member"),label=FALSE, cols = c(pal3))
+plot2 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("blueprint_labels"),label=FALSE, cols = c(pal1,pal2))
+
+plot3 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("carrier_status"),label=FALSE, cols = c(pal2))
+
+
+plot4 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("blueprintfine_labels"),label=FALSE, cols = c(pal1,pal2))
+#plt the four
+plot <- ggarrange(plot1, plot2, plot3, plot4, ncol = 2, nrow = 2)
+plot
+# ggsave(paste0(figures_loc,"3_umap.pdf"), plot, units = "in", width = 8, height = 8)
+# plot
+```
+
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+plot <- DimPlot(pbmc10k, reduction = "umap", group.by = c("family_member","blueprint_labels","carrier_status","family_member","blueprintfine_labels"),label=FALSE)
+ggsave(paste0(figures_loc,"3_umap_fine.pdf"), plot, units = "in", width = 8, height = 8)
+plot
+#save as RDS
+saveRDS(pbmc10k, file.path(PROJECT_DIR, "files/r_analysis/pbmc10k_celltype.rds"))
+```
+
+
+
+
+
+
+
+## Fig. S2E: cell-type composition of each individual
+
+Absolute number of cells of each cell type per individual, using the smoothed Blueprint labels set above
+(`blueprint_labels`, the labels used in Fig. 2A and Tables E19–E20; 69,541 cells after QC).
+
+```{r fig-s2e-composition, fig.width=7, fig.height=4, fig.align='center', out.width='75%'}
+s2e <- pbmc10k@meta.data %>%
+  dplyr::count(family_member, blueprint_labels, name = "n_cells") %>%
+  dplyr::mutate(family_member = factor(family_member,   # bottom-to-top order of the published panel
+                                       levels = c("Brother", "Father", "Mother", "Proband", "Proband Post SC")))
+p_s2e <- ggplot(s2e, aes(x = n_cells, y = family_member, fill = blueprint_labels)) +
+  geom_col() +
+  scale_fill_manual(values = celltype_cols, name = "CellType\nAssignment") +   # analysis/shared/palettes.R
+  labs(title = "Celltype composition of each individual", x = "Number of cells", y = NULL) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+ggsave(paste0(figures_loc, "2_celltype_composition_FigS2E.pdf"), p_s2e, width = 7, height = 4)
+p_s2e
+```

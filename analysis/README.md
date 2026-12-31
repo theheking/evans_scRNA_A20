@@ -1,106 +1,46 @@
-# Downstream analyses
+# Analysis notebooks
 
-Code for the analyses and figures. It is the original analysis code with:
-- participant codes replaced by the de-identified sample IDs (`P1_preSCTx`, `P1_postSCTx`, `MOTHER`, `BROTHER`, `FATHER`; captures `CAP1`–`CAP3`);
-- the `sample_name` column renamed `sample_id`, as in the processed matrix;
-- personal and HPC paths replaced by settings;
-- notebook outputs removed.
+R Markdown notebooks in numbered parts that follow the paper. Run them in order: part, then notebook number.
+Velocity and the Spectra model fit are Python notebooks. They need the cluster outputs from [`bash/`](../bash/README.md).
 
-The analysis logic is unchanged.
+| Part | Notebook | What it does | Figures and tables |
+|---|---|---|---|
+| **1. Cells** | `01_cells/01_demultiplexing.Rmd` | HTO demultiplexing | E1A–B |
+| | `01_cells/02_clustering.Rmd` | Quality control, integration, clustering, SingleR, UMAP | 2A, E1C–E, E2A–B, E2E |
+| | `01_cells/03_celltype_annotation.Rmd` | ScType fine cell types | E2D |
+| | `01_cells/04_composition_and_correlation.Rmd` | Composition, sample correlation | 4A, E2D |
+| **2. *TNFAIP3*** | `02_tnfaip3/01_transcript_structure.Rmd` | Transcripts and conservation at the variant | 3B |
+| | `02_tnfaip3/02_expression_and_splicing.Rmd` | Expression, isoforms and splicing (Whippet) | 2C, 3C, 3H, E2C, E6B, Table E14 |
+| | `02_tnfaip3/03_variants_and_allele_specific_expression.Rmd` | Allele-specific expression, variant annotation | E6A |
+| **3. Differential expression** | `03_differential_expression/01_differential_expression.Rmd` | Proband vs each other sample | 4E, E8A–C, Tables E22–E23 |
+| | `03_differential_expression/02_carrier_and_proband_vs_noncarrier.Rmd` | Carriers and proband vs non-carriers | 2B, 4B–D, E7B–C |
+| | `03_differential_expression/03_tf_target_enrichment.Rmd` | Transcription-factor targets | 4D |
+| **4. Spectra** | `04_spectra/01_fit_spectra.ipynb` | Fits the Spectra model | |
+| | `04_spectra/02_inspect_spectra.ipynb` | Extracts programme scores | |
+| | `04_spectra/03_spectra_programmes.Rmd` | Programme activity by group | 5A–E |
+| **5. Velocity** | `05_velocity/01_rna_velocity.ipynb` | scVelo latent time | E7A |
 
-## This is the primary route to the figures
+`06_not_in_paper/` holds exploratory notebooks that no figure or table uses. `shared/` holds the colour palettes for R
+and Python, used by every notebook, and `fig_umap.py`, which redraws the Fig 2A panels from the processed matrix.
 
-The notebooks in `r_analysis/` produced the published panels. Where they differ from `pipeline/`, these
-notebooks are authoritative. `r_analysis/2_clustering.Rmd` loads the cached Harmony object and SingleR
-predictions that gave the published UMAP; `pipeline/02_clustering.Rmd` reuses those UMAP coordinates
-(see the top-level README).
-
-| Figure panel | Notebook |
-|---|---|
-| S1A–B | `r_analysis/1_demultiplexing.Rmd` |
-| Fig 2A, S1C–E, S2A–B, S2E | `r_analysis/2_clustering.Rmd` (Fig 2A panels also `figures/fig_umap.py`) |
-| S2D | `r_analysis/2_clustering_confirmation.Rmd`, `r_analysis/3_analysis.Rmd` |
-| Fig 2B, 4B, 4C, 4D, S9B–C | `r_analysis/14_analysis.Rmd` (4D also `17_analysis.Rmd`) |
-| Fig 2C, 3C, 3H, S2C, S6B | `r_analysis/4_whippet_gene.Rmd` |
-| Fig 3B | `scripts/1_transcripts_tnf.Rmd` |
-| S6A | `scripts/7_snp_visualisation.Rmd` (allele-specific expression section) |
-| Fig 4A | `r_analysis/3_analysis.Rmd` |
-| Fig 4E, S8A–C | `r_analysis/3_differential_expression.Rmd` |
-| Fig 5A–E | `r_analysis/5_spectra_test.Rmd` |
-| S9A | `scripts/8_velocyto.ipynb` |
-
-Colours come from `R/palettes.R` (R) and `figures/palettes.py` (Python), so a value has the same colour in
-every panel.
-
-## Knitting the notebooks (rendered reports)
-
-The documentation site links each notebook to its knitted HTML report in `reports/`. To make them:
-
-1. Build the inputs the notebooks read, in `files/` (git-ignored), with the private script kept outside the
-   repository (`prepare_render_inputs.R`). It links or copies each input from the original project folder and
-   replaces participant codes with the de-identified sample IDs, then checks every output.
-2. `Rscript tools/render_reports.R` knits the notebooks in analysis order into `reports/`. Failures are listed
-   in `results/render_log.tsv`; the other notebooks still run.
-3. `bash tools/check_identifiers.sh` must say PASS before `reports/` is committed.
-
-`scripts/7_snp_visualisation.Rmd` is not knitted for the site because it prints individual germline variant
-calls, and `r_analysis/15_alignment.Rmd` is a stub without its input.
+This is the original analysis code, with participant codes replaced by de-identified sample IDs (`P1_preSCTx`,
+`P1_postSCTx`, `MOTHER`, `BROTHER`, `FATHER`; captures `CAP1`–`CAP3`), personal paths replaced by settings, and outputs
+removed. `01_cells/02_clustering.Rmd` loads the cached Harmony object and SingleR predictions behind the published UMAP.
 
 ## Inputs
 
-The R notebooks read the objects written by [`pipeline/`](../pipeline/README.md):
+Paths are relative to the repository root; set `EVANS_PROJECT_DIR` to use another folder. Inputs go in `files/` and
+outputs in `results/`; git ignores both.
 
 | Object | Made by |
 |---|---|
-| `results/objects/03_pbmc_celltype_sctype.rds` | `pipeline/03_celltype_confirmation.Rmd` |
-| `results/objects/04_pbmc_celltype_analysis.rds` | `pipeline/04_export_processed.Rmd` |
-| `results/processed/TNFAIP3_ES_scRNA_processed.h5ad` | `pipeline/04_export_processed.Rmd` |
+| `results/objects/03_pbmc_celltype_sctype.rds` | `01_cells/03_celltype_annotation.Rmd` (or `pipeline/03`) |
+| `results/objects/04_pbmc_celltype_analysis.rds` | `01_cells/04_composition_and_correlation.Rmd` (or `pipeline/04`) |
+| `files/cell_metadata.tsv.gz` | ArrayExpress |
 
-Paths are relative to `PROJECT_DIR`. It defaults to the repository root; set the `EVANS_PROJECT_DIR`
-environment variable to use another folder. Other inputs (public datasets, GWAS catalogue files, gene sets)
-are expected under `PROJECT_DIR/files/`.
+## Rendered reports
 
-The HPC scripts in `scripts/` need these variables set before running. Each script stops with a message if one
-is missing:
-
-| Variable | Meaning |
-|---|---|
-| `PROJECT_DIR` | project folder on the cluster (Cell Ranger outputs, `files/`, `out/`) |
-| `SCRATCH_DIR` | tools (`bin/`) and references (`reference/`) |
-| `DATA_DIR` | large references (`reference/`: 1000 Genomes panel, dbSNP, GENCODE FASTA) |
-| `SHARED_DATA_DIR` | Whippet genome index (`genomes/`) |
-
-## Contents
-
-### `scripts/`: HPC and preprocessing
-
-| File | Purpose |
-|---|---|
-| `1_*` | Cell Ranger: see `pipeline/00_cellranger.sh` |
-| `1_transcripts_tnf.Rmd` | TNFAIP3 transcript structure |
-| `2_samtools_merge.sh`, `2_pseudobulk_seperate.sh` | Merge BAMs, split into per-sample/cell-type pseudobulk BAMs, Whippet quantification |
-| `3_bam_visualise.sh` | Coverage tracks for the TNFAIP3 locus |
-| `4_whippet_pseudobulk*.sh` | Whippet splicing quantification and delta-PSI on pseudobulks |
-| `5_*`, `6_scrna_mono.sh`, `6_Monopgen/` | Germline variant calling from scRNA-seq reads (Monopogen), phasing, GWAS overlap |
-| `7_snp_visualisation.Rmd` | Variant visualisation |
-| `8_velocyto*` | RNA velocity: see `pipeline/00b_velocyto.sh` and `pipeline/05_velocity.ipynb` |
-| `9_machinelearning.ipynb` | 5′ UTR translation-efficiency prediction |
-| `atac/1_qc.Rmd` | Multiome ATAC QC |
-
-### `figures/`
-
-| File | Purpose |
-|---|---|
-| `fig_umap.py` | UMAP panels (family member, cell type, fine cell type), drawn from the coordinates in `TNFAIP3_ES_scRNA_processed.h5ad`. Usage: `python3 analysis/figures/fig_umap.py <processed.h5ad> <output prefix>` |
-
-### `r_analysis/`: analyses and figures
-
-| File | Purpose |
-|---|---|
-| `1_`, `2_` | Demultiplexing, clustering, annotation: see `pipeline/01`–`03` |
-| `3_analysis.Rmd` | Cohort composition, cell-type filtering, sample correlations |
-| `3_differential_expression.Rmd` | Per-cell-type differential expression |
-| `4_whippet_gene.Rmd` | TNFAIP3 transcript usage (Whippet) |
-| `4_spectra_analysis.ipynb`, `5_spectra*.Rmd/ipynb` | Spectra gene programmes |
-| `7_milo.Rmd` | Differential abundance (miloR) |
-| `14_analysis.Rmd`, `15_alignment.Rmd`, `17_analysis.Rmd` | Additional analyses (velocity genes, alignment, TF target sets) |
+`Rscript tools/render_reports.R` knits parts 1–5 into `reports/`, or name notebooks to knit only those. Run
+`bash tools/check_identifiers.sh` before committing reports; it must say PASS.
+`02_tnfaip3/03_variants_and_allele_specific_expression.Rmd` is not knitted for the site because it prints individual
+germline variant calls.

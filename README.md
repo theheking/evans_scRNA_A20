@@ -26,43 +26,36 @@ Please access the website:
 
 # Code
 
-There are two routes from the count matrices to the figures. **`analysis/` is the primary route**: it is the
-code that made the published figures, de-identified but otherwise unchanged.
-
-| Route | Folder | Use it to |
-|---|---|---|
-| **Primary: figure code** | [`analysis/`](analysis/README.md) | reproduce the published panels exactly |
-| Portable re-implementation | [`pipeline/`](pipeline/README.md) | rebuild the processed matrix from FASTQ in one run |
-
-**How the two connect.** The published UMAP and cell-type labels come from `analysis/r_analysis/2_clustering.Rmd`.
-That notebook loads two cached objects made in January 2025: the Harmony-integrated object
-(`pbmc10k_test_harmony.rds`) and the SingleR predictions (`pred.rds`). UMAP and Harmony are not bit-for-bit
-reproducible across package versions and thread counts, so recomputing them gives a UMAP with the same
-clusters but a different layout. `pipeline/` therefore does QC and integration itself, then, with
-`use_published_umap: true` in `config.yml`, replaces its computed UMAP with the published coordinates and keeps
-its own as `umap.computed`. It stops if the two cell sets differ. Both routes end at the same 69,541 cells and
-labels in `TNFAIP3_ES_scRNA_processed.h5ad`.
-
-Shared colours for family member, carrier status, cell type and pathway are in `analysis/R/palettes.R` and
-`analysis/figures/palettes.py`. Every script that colours by these values reads them from there.
+| Folder | What is in it |
+|---|---|
+| [`analysis/`](analysis/README.md) | R Markdown notebooks in numbered parts that follow the paper; these made the published figures |
+| [`bash/`](bash/README.md) | Cluster scripts, in the order they run |
+| [`pipeline/`](pipeline/README.md) | Portable rebuild of the processed matrix from FASTQ in one run |
+| `reports/` | Knitted notebooks (HTML), also on the website |
+| `source/`, `tools/` | Website source; report rendering and identifier check |
 
 ```
 analysis/
-  r_analysis/                 R notebooks that made the figures (numbered in analysis order)
-  scripts/                    HPC scripts (Cell Ranger, velocyto, Whippet, Monopogen, Spectra)
-  figures/                    figure helpers and palettes.py
-  R/palettes.R                shared colour palettes
-pipeline/
-  00_cellranger.sh            FASTQ -> per-capture count matrices (Cell Ranger 8.0.0, Ensembl GRCh38 r77)
-  00b_velocyto.sh             BAM -> spliced/unspliced loom files
-  01_demultiplexing.Rmd       HTO demultiplexing, de-identified sample IDs
-  02_clustering.Rmd           QC, Harmony integration, clustering, SingleR, published UMAP
-  03_celltype_confirmation.Rmd  ScType
-  04_export_processed.Rmd     processed .h5ad + analysis object
-  05_velocity.ipynb           scVelo RNA velocity
-  config.yml                  paths and parameters
-tools/check_identifiers.sh    checks the repository against a private identifier list
+  01_cells/                     demultiplexing, clustering, cell types, composition
+  02_tnfaip3/                   transcripts, expression, splicing, allele-specific expression
+  03_differential_expression/   proband, carriers and non-carriers; transcription-factor targets
+  04_spectra/                   gene programmes
+  05_velocity/                  RNA velocity
+  06_not_in_paper/              exploratory
+  shared/                       colour palettes, UMAP panels
+bash/
+  01_cellranger/  02_velocyto/  03_pseudobulk/  04_whippet/
+  05_germline_variants/  06_allele_specific/  07_not_in_paper/
 ```
+
+[`analysis/README.md`](analysis/README.md) lists which notebook makes each figure.
+
+**How `analysis/` and `pipeline/` connect.** The published UMAP and cell-type labels come from
+`analysis/01_cells/02_clustering.Rmd`, which loads two cached objects made in January 2025: the Harmony-integrated
+object (`pbmc10k_test_harmony.rds`) and the SingleR predictions (`pred.rds`). UMAP and Harmony are not bit-for-bit
+reproducible across package versions, so `pipeline/` does its own QC and integration, then uses the published UMAP
+coordinates (`use_published_umap: true` in `config.yml`). Both end at the same 69,541 cells in
+`TNFAIP3_ES_scRNA_processed.h5ad`.
 
 # Data availability
 

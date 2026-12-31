@@ -1,0 +1,339 @@
+---
+title: "1.3 Cell-type annotation (ScType)"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+  toc: true
+  html_notebook: null
+toc_depth: 2
+number_sections: true
+fig_caption: true
+fig_width: 6
+fig_height: 4
+keep_tex: true
+latex_engine: xelatex
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+```
+
+
+Here I want to use a complementary method to confirm the accuracy of celltype assingment on our dataset. 
+
+```{r setup, include=FALSE}
+library(celldex)
+library(Seurat)
+library(SingleR)
+library(pheatmap)
+library(viridis)
+library(ggalluvial)
+library(openxlsx)
+library(ggpubr)
+library(dplyr)
+library(tidyr)
+library(xlsx)
+library(FNN)
+
+lapply(c("dplyr","Seurat","HGNChelper"), library, character.only = T)
+
+# load gene set preparation function
+source("https://raw.githubusercontent.com/IanevskiAleksandr/sc-type/master/R/gene_sets_prepare.R")
+# load cell type annotation function
+source("https://raw.githubusercontent.com/IanevskiAleksandr/sc-type/master/R/sctype_score_.R")
+# DB file
+db_ <- "https://raw.githubusercontent.com/IanevskiAleksandr/sc-type/master/ScTypeDB_full.xlsx";
+tissue <- "Immune system" # e.g. Immune system,Pancreas,Liver,Eye,Kidney,Brain,Lung,Adrenal,Heart,Intestine,Muscle,Placenta,Spleen,Stomach,Thymus 
+
+# prepare gene sets 
+gs_list <- gene_sets_prepare(db_, tissue)
+
+figures_loc <- file.path(PROJECT_DIR, "results/figures/")
+pbmc_analysis <- readRDS(file.path(PROJECT_DIR, "files/r_analysis/pbmc10k_celltype.rds"))
+```
+
+
+
+## Orthogonal Verification of Phenotypic Identities via ScType
+To guarantee the reproducibility and robustness of our single-cell annotations, we deploy an alternative, independent cell-type classification framework using ScType. While correlation-based platforms (such as SingleR) rely heavily on similarity metrics mapped against reference bulk RNA transcriptomes, ScType utilizes an analytical scoring strategy driven by a heavily curated database of cell-type-specific positive and negative marker sets. Implementing this orthogonal check allows us to rigorously cross-verify our clusters and uncover any mapping biases introduced by the reference platform.
+
+
+```{r}
+
+# check Seurat object version (scRNA-seq matrix extracted differently in Seurat v4/v5)
+seurat_package_v5 <- isFALSE('counts' %in% names(attributes(pbmc_analysis[["RNA"]])));
+print(sprintf("Seurat object %s is used", ifelse(seurat_package_v5, "v5", "v4")))
+
+# extract scaled scRNA-seq matrix
+scRNAseqData_scaled <- if (seurat_package_v5) as.matrix(pbmc_analysis[["RNA"]]$scale.data) else as.matrix(pbmc_analysis[["RNA"]]@scale.data)
+
+# run ScType
+es.max <- sctype_score(scRNAseqData = scRNAseqData_scaled, scaled = TRUE, gs = gs_list$gs_positive, gs2 = gs_list$gs_negative)
+
+# NOTE: scRNAseqData parameter should correspond to your input scRNA-seq matrix. For raw (unscaled) count matrix set scaled = FALSE
+# When using Seurat, we use "RNA" slot with 'scale.data' by default. Please change "RNA" to "SCT" for sctransform-normalized data,
+# or to "integrated" for joint dataset analysis. To apply sctype with unscaled data, use e.g. pbmc[["RNA"]]$counts or pbmc[["RNA"]]@counts, with scaled set to FALSE.
+
+
+cL_results <- do.call("rbind", lapply(unique(pbmc_analysis@meta.data$seurat_clusters), function(cl) {
+    cluster_cells <- rownames(pbmc_analysis@meta.data[pbmc_analysis@meta.data$seurat_clusters == cl, ])
+    es.max.cl <- rowSums(es.max[, cluster_cells, drop = FALSE])
+    es.max.cl <- sort(es.max.cl, decreasing = TRUE)
+    
+    # Print statements for debugging
+    print(paste("Cluster:", cl))
+    print(paste("Number of cells in cluster:", length(cluster_cells)))
+    print(paste("Number of scores:", length(es.max.cl)))
+    
+    head(data.frame(cluster = cl, type = names(es.max.cl), scores = es.max.cl, ncells = length(cluster_cells)), 1)
+}))
+
+
+sctype_scores <- cL_results %>% group_by(cluster) %>% top_n(n = 1, wt = scores)  
+
+# set low-confident (low ScType score) clusters to "unknown"
+sctype_scores$type[as.numeric(as.character(sctype_scores$scores)) < sctype_scores$ncells/4] <- "Unknown"
+```
+
+The table below outlines the primary ScType identity assignments mapped onto each individual unsupervised Seurat cluster, along with their respective quantitative confidence scores.
+```{r}
+# Display cluster assignment metrics
+knitr::kable(sctype_scores[, 1:3], 
+             caption = "ScType Cluster Assignment and Enrichment Confidence Summary",
+             col.names = c("Seurat Cluster", "Assigned Identity", "Enrichment Score"),
+             row.names = FALSE,
+             align = "ccc")
+```
+
+## Unsupervised Grouping Overlays and Initial Mappings
+Following cluster-level scoring, single-cell metadata arrays are updated to map individual cellular barcodes to their respective ScType classifications. The initial distribution of these classifications across our cells is visualized below using low-dimensional UMAP embeddings.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+pbmc_analysis@meta.data$sctype_classification = ""
+for(j in unique(sctype_scores$cluster)){
+  cl_type = sctype_scores[sctype_scores$cluster==j,]; 
+  pbmc_analysis@meta.data$sctype_classification[pbmc_analysis@meta.data$seurat_clusters == j] = as.character(cl_type$type[1])
+}
+
+DimPlot(pbmc_analysis, reduction = "umap", label = FALSE, repel = TRUE, group.by = 'sctype_classification')        
+
+```
+
+
+```{r}
+unique(pbmc_analysis@meta.data$blueprint_labels)
+
+```
+
+
+```{r}
+unique(pbmc_analysis@meta.data$sctype_classification )
+```
+
+
+## High-Dimensional Neighborhood Regularization and Smoothing
+To correct for potential stochastic noise or localized false-positive mapping assignments, labels are refined using spatial transcriptomic regularizations. Transfer anchors are computed across the linear reduction layers via reciprocal PCA loops, and a $k$-Nearest Neighbors ($k$-NN) lookup network ($k=10$) is established.Transient out-of-context label dropouts are regularized by assigning individual cells the dominant phenotypic identity shared by their nearest spatial neighbors. This process smooths boundaries across the UMAP manifold and reduces single-cell mapping noise.
+
+```{r, warning=FALSE, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+# The sc-type wrapper call that stood here (run_sctype) wrote its result to an object that was never used:
+# sctype_classification was already set in the chunks above. It also cannot read Seurat v5 objects
+# (it looks for @scale.data, which Assay5 does not have), so it is no longer run.
+
+#rename blueprint_labels to blueprint_labels_old
+#repeat with blueprintfine_labels\ "blueprintfine_labels")
+pbmc_analysis@meta.data$sctype_classification_old <- pbmc_analysis@meta.data$sctype_classification
+
+# 1. Ensure reference has proper identities
+Idents(pbmc_analysis) <- "sctype_classification_old"
+
+# 2. Find anchors between reference and query (pooled)
+anchors <- FindTransferAnchors(reference = pbmc_analysis, query = pbmc_analysis, 
+                               dims = 1:12,  # or whatever dims you used for PCA
+                               reduction = "rpca")  
+
+
+# 3. Transfer cell type annotations
+transfer_result <- TransferData(anchorset = anchors, 
+                                refdata = pbmc_analysis$sctype_classification_old,  # labels from reference
+                                dims = 1:12)
+#pooled remove the predicted.id from pooled
+for (colname in colnames(pbmc_analysis@meta.data)) {
+  #if it contains score or predicted then assign as null
+  if (grepl("score1|sctype",colname)){
+    print(colname)
+    # pooled@meta.data[[colname]] <- NULL
+  }
+}
+
+pbmc_analysis <- AddMetaData(pbmc_analysis, metadata = transfer_result)
+#calculate clusters again 
+pbmc_analysis <- FindClusters(pbmc_analysis, 
+ resolution = 0.3, algorithm = 3, random.seed = 11,
+ cluster.name="leiden",group.singletons=FALSE)
+
+# 2. For each cluster, find the most dominant assigned celltype
+dominant_celltype_per_cluster <- pbmc_analysis@meta.data %>%
+  group_by(leiden, predicted.id) %>%
+  summarise(Count = n()) %>%
+  mutate(Proportion = Count / sum(Count)) %>%
+  arrange(leiden, desc(Proportion)) %>%
+  slice_head(n = 1) %>%
+  ungroup()
+
+# 3. Map dominant cell type back to clusters (if you want to relabel cells)
+pbmc_analysis$raw_assigned_celltype <- plyr::mapvalues(
+  pbmc_analysis$leiden,
+  from = dominant_celltype_per_cluster$leiden,
+  to = as.character(dominant_celltype_per_cluster$predicted.id)
+)
+k <- 10
+umap_coords <- Embeddings(pbmc_analysis, "umap")
+neighbors <- get.knn(umap_coords, k = k)$nn.index
+
+original_labels <- pbmc_analysis$raw_assigned_celltype
+smoothed_labels <- sapply(1:nrow(neighbors), function(i) {
+  neighbor_labels <- original_labels[neighbors[i,]]
+  names(sort(table(neighbor_labels), decreasing = TRUE))[1]
+})
+
+pbmc_analysis$sctype_classification <- smoothed_labels
+```
+
+
+The regularized and smoothed ScType classifications are mapped below onto the final low-dimensional coordinate spaces:
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+a <- DimPlot(pbmc_analysis, reduction = "umap", label = TRUE, repel = TRUE, group.by = 'sctype_classification')        
+a
+```
+
+## Mapping Inter-Method Concordance through an Alluvial Plot
+
+To directly track the degree of consistency between our two classification methods, we standardize the nomenclature of the primary lineages (B-cells, NK cells, CD4+ T-cells, and CD8+ T-cells) across both platforms. This cross-platform consistency is evaluated using an alluvial diagram, which maps how individual cells transition between classifications. This visualization highlights areas of high agreement between the methods, as well as any systematic variations in lineage definitions.
+
+
+```{r, warning=FALSE, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+sctype_classification_equivalent <- ifelse(grepl("B cell", pbmc_analysis@meta.data$sctype_classification), "B-cells", 
+                                    ifelse(grepl("Natural killer", pbmc_analysis@meta.data$sctype_classification), "NK cells",
+                                    ifelse(grepl("CD8", pbmc_analysis@meta.data$sctype_classification), "CD8+ T-cells",
+                                    ifelse(grepl("CD4", pbmc_analysis@meta.data$sctype_classification), "CD4+ T-cells", "Other"))))
+
+blueprint_labels_equivalent <- ifelse(grepl("B-cells", pbmc_analysis@meta.data$blueprint_labels), "B-cells", 
+                               ifelse(grepl("NK cells", pbmc_analysis@meta.data$blueprint_labels), "NK cells",
+                               ifelse(grepl("CD8", pbmc_analysis@meta.data$blueprint_labels), "CD8+ T-cells",
+                               ifelse(grepl("CD4", pbmc_analysis@meta.data$blueprint_labels), "CD4+ T-cells", "Other"))))
+
+combine <- data.frame(sctype = sctype_classification_equivalent, blueprint = blueprint_labels_equivalent) 
+combine <- combine %>% group_by(sctype, blueprint) %>% summarise(n = n(), .groups = 'drop') %>% arrange(desc(n))
+
+# Render the alluvial cross-platform transition map
+ggplot(data = combine, aes(axis1 = sctype, axis2 = blueprint, y = n)) +
+  geom_alluvium(aes(fill = sctype), alpha = 0.75, width = 1/12) +
+  geom_stratum(width = 1/8, fill = "white", color = "grey30") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3) +
+  scale_x_discrete(limits = c("ScType Framework", "Blueprint Reference"), expand = c(0.15, 0.05)) +
+  scale_fill_viridis_d(option = "mako", name = "ScType Groups") +
+  theme_minimal() +
+  theme(panel.grid = element_blank(), axis.text.y = element_blank(), axis.title = element_blank())
+```
+
+
+
+## Proportional Donor Sample Compositions
+Finally, cellular frequencies are tracked across individual donors to ensure phenotypic compositions remain consistent across the cohort. The stacked bar chart illustrates the absolute cell-type distributions across all samples, tracking individual donor diversity profiles.
+
+```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
+#check the 
+#do a stacked bar plot of every individual and their celltype composition
+a <- pbmc_analysis@meta.data %>%
+  group_by(family_member, sctype_classification) %>%
+  summarise(n = n()) %>%
+  ggplot(aes(y = family_member, x = n, fill = sctype_classification)) +
+  geom_bar(stat = "identity") +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+  labs(title = "Celltype composition of each individual", x = "Family Member", y = "Number of cells") 
+#save ggplot to figure_loc
+ggsave(paste0(figures_loc,"9_celltype_composition_sctype_classification.pdf"))
+
+a
+```
+
+The underlying percentage metrics showing the relative abundance of each cell type across our samples are compiled in the reference matrix below:
+
+```{r}
+df_celltype <- pbmc_analysis@meta.data %>%
+  group_by(family_member, sctype_classification) %>%
+  summarise(n = n()) 
+df_celltype <- df_celltype %>%
+  group_by(family_member) %>%
+  mutate(percentage = n/sum(n)) %>%
+  dplyr::select(-n) %>%
+  spread(sctype_classification, percentage, fill = 0) %>%
+  arrange(family_member) %>% as.data.frame()
+#place family_member as rownames and drop
+rownames(df_celltype) <- df_celltype$family_member
+df_celltype <- df_celltype %>% dplyr::select(-family_member)
+head(df_celltype)
+
+```
+
+
+```{r, include=FALSE}
+# assigned_celltype: final Blueprint cell type (smoothed labels of Fig. 2A); later notebooks group by it
+if (!"assigned_celltype" %in% colnames(pbmc_analysis@meta.data)) pbmc_analysis$assigned_celltype <- pbmc_analysis$blueprint_labels
+saveRDS(pbmc_analysis, file.path(PROJECT_DIR, "results/objects/03_pbmc_celltype_sctype.rds"))
+# 
+# t <- df_celltype
+# hc=hclust(dist(t),method="ward.D2")
+# hc=stats::reorder(hc,wts=-as.matrix(t)%*%seq(ncol(t))^2) # vegan::reorder.hclust
+# tree=ggdendro::dendro_data(as.dendrogram(hc),type="rectangle")
+# 
+# p1=ggplot(ggdendro::segment(tree))+
+# geom_segment(aes(x=y,y=x,xend=yend,yend=xend),lineend="round",size=.4)+
+# scale_x_continuous(expand=expansion(add=c(0,.01)))+ # don't crop half of line between top-level nodes
+# scale_y_continuous(limits=.5+c(0,nrow(t)),expand=c(0,0))+
+# theme(
+#   axis.text=element_blank(),
+#   axis.ticks=element_blank(),
+#   axis.ticks.length=unit(0,"pt"), # remove extra space occupied by ticks
+#   axis.title=element_blank(),
+#   panel.background=element_rect(fill="white"),
+#   panel.grid=element_blank(),
+#   plot.margin=margin(5,5,5,0)
+# )
+# 
+# t=t[hc$labels[hc$order],]
+# t2=data.frame(V1=rownames(t)[row(t)],V2=colnames(t)[col(t)],V3=unname(do.call(c,t)))
+# lab=round(100*t2$V3)
+# lab[lab==0]=""
+# 
+# p2=ggplot(t2,aes(x=factor(V1,level=rownames(t)),y=V3,fill=V2))+
+# geom_bar(stat="identity",width=1,position=position_fill(reverse=T))+
+# geom_text(aes(label=lab),position=position_stack(vjust=.5,reverse=T),size=3.5)+
+# coord_flip()+
+# scale_x_discrete(expand=c(0,0))+
+# scale_y_discrete(expand=c(0,0))+
+# # scale_fill_manual(values=colorspace::hex(HSV(head(seq(0,360,length.out=ncol(t)+1),-1),.5,1)))+
+# theme(
+#   axis.text=element_text(color="black",size=11),
+#   axis.text.x=element_blank(),
+#   axis.ticks=element_blank(),
+#   axis.title=element_blank(),
+#   legend.position="left",
+#   plot.margin=margin(5,0,5,5)
+# )
+# 
+# cowplot::plot_grid(p2,p1,rel_widths=c(1,.4))
+# ggsave(paste0(figures_loc,"9_celltype_composition_hierarchialclustering_sctype.pdf"),height=.25*nrow(t),width=7)
+
+```
+
+

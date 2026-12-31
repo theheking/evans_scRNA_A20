@@ -36,25 +36,14 @@ html_static_path = ['_static'] if os.path.isdir(os.path.join(os.path.dirname(__f
 # so new files appear in the docs without editing this list.
 REPO = 'https://github.com/theheking/evans_scRNA_A20/blob/main/'
 SECTIONS = {
-    'data_processing_quantification': [
-        'analysis/r_analysis/1_*', 'analysis/scripts/1_*', 'analysis/scripts/2_*', 'analysis/scripts/8_*',
-        'pipeline/0*',
-    ],
-    'cell_annotation_clustering': [
-        'analysis/r_analysis/2_*', 'analysis/figures/*', 'analysis/r_analysis/3_analysis.Rmd',
-        'analysis/scripts/atac/*',
-    ],
-    'regulatory_program_inference': [
-        'analysis/r_analysis/*spectra*', 'analysis/r_analysis/14_*', 'analysis/r_analysis/17_*',
-    ],
-    'differential_and_neighbourhood_analysis': [
-        'analysis/r_analysis/3_differential_expression.Rmd', 'analysis/r_analysis/7_*',
-    ],
-    'targeted_locus_analysis': [
-        'analysis/r_analysis/4_whippet*', 'analysis/r_analysis/15_*',
-        'analysis/scripts/3_*', 'analysis/scripts/4_*', 'analysis/scripts/5_*', 'analysis/scripts/6_*',
-        'analysis/scripts/6_Monopgen/*', 'analysis/scripts/7_*', 'analysis/scripts/9_*',
-    ],
+    'part1_cells': ['analysis/01_cells/*', 'analysis/shared/fig_umap.py'],
+    'part2_tnfaip3': ['analysis/02_tnfaip3/*'],
+    'part3_differential_expression': ['analysis/03_differential_expression/*'],
+    'part4_spectra': ['analysis/04_spectra/*'],
+    'part5_velocity': ['analysis/05_velocity/*'],
+    'bash_scripts': ['bash/0[1-6]_*/*'],
+    'pipeline': ['pipeline/0*'],
+    'not_in_paper': ['analysis/06_not_in_paper/*', 'bash/07_not_in_paper/*'],
 }
 LANG = {'.sh': 'bash', '.py': 'python', '.R': 'r'}
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -156,7 +145,7 @@ def generate_code_pages():
         for pat in patterns:
             for path in sorted(glob.glob(os.path.join(ROOT, pat))):
                 rel = os.path.relpath(path, ROOT)
-                if not os.path.isfile(path) or rel in seen or rel.endswith('.md'):
+                if not os.path.isfile(path) or rel in seen or rel.endswith(('.md', '.rds', '.xlsx', '.html')):
                     continue
                 seen.add(rel)
                 n += 1

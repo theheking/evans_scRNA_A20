@@ -32,7 +32,7 @@ library(tidyr)
 library(scCustomize)
 library(knitr)
 source("R/utils.R")
-source("../analysis/R/palettes.R")   # shared figure colours
+source("../analysis/shared/palettes.R")   # shared figure colours
 cfg <- load_config(params$config)
 set.seed(cfg$seed)
 

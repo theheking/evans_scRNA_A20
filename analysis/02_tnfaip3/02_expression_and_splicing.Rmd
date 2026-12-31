@@ -1,0 +1,960 @@
+---
+title: "2.2 TNFAIP3 expression and splicing (Whippet)"
+author: "Helen King"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: true
+keep_tex: true
+latex_engine: xelatex
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+```
+
+
+\newpage
+## Data Loading and Batch Segmentation
+```{r setup, include=FALSE}
+#load the library
+library(readr)
+library(dplyr)
+library(purrr)
+library(stringr)
+library(ggplot2)
+library(reshape2)
+library(pheatmap)
+library(ggpubr)
+library(rstatix)
+library(tidyr)
+library(reshape2)
+library(readxl)
+library(broom)
+library(tidyverse)
+
+
+
+t_test_line <- function(cell_type){
+  print(cell_type)
+  print(all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Patient` == "P1_preSCTx"])
+  t_test_results <- t.test(all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Patient` != "P1_preSCTx"], mu = all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Patient` == "P1_preSCTx"])
+ return(c(celltype=cell_type, low_ci=t_test_results$conf.int[1], high_ci=t_test_results$conf.int[2], p.value=t_test_results$p.value))}
+
+
+
+# Function to process each file
+process_file_gene <- function(file) {
+  data <- read.table(file, header = TRUE, sep = "\t", row.names = NULL)
+  colnames(data) <- c("Isoform", "Tpm", "Read_Counts")
+  data <- data %>% dplyr::select(Isoform, Tpm)
+  colnames(data)[2] <- paste("Tpm", gsub(".sortedByCoord.out.gene.tpm.gz", "", basename(file)), sep = "_")
+  #reset rownames to Isoform 
+  return(data)
+}
+
+# Function to process each file
+process_file_psi <- function(file) {
+  data <- read.table(file, header = TRUE, sep = "\t", row.names = NULL)
+  colnames(data) <- c( "Gene"  ,      "Node"   ,     "Coord"     ,  "Strand"   ,   "Type"   ,     "Psi"       ,  "CI_Width"  ,  "CI_Lo.Hi"   , "Total_Reads" ,"Complexity" , "Entropy"  ,   "Inc_Paths",   "Exc_Paths"  , "Edges")
+  # data <- data %>% filter(Gene=="ENSG00000118503")
+  data <- data %>% filter(Gene=="TNFAIP3")
+  #make a new row with sample name 
+  data["Sample"] <-  gsub(".sortedByCoord.out.psi.gz", "", basename(file))
+  #reset rownames to Isoform 
+  return(data)
+}
+
+
+# Function to process each file
+process_file_isoform <- function(file) {
+  data <- read.table(file, header = TRUE, sep = "\t", row.names = NULL)
+  colnames(data) <- c("Isoform", "Tpm", "Read_Counts")
+  data <- data %>% dplyr::select(Isoform, Tpm)
+  colnames(data)[2] <- paste("Tpm", gsub(".sortedByCoord.out.isoform.tpm.gz", "", basename(file)), sep = "_")
+  #reset rownames to Isoform 
+  return(data)
+}
+
+t_test_line_carrier <- function(cell_type){
+  print(cell_type)
+  print(all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Carrier_Status` == "Proband"])
+  t_test_results <- t.test(all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Carrier_Status` != "Proband"], mu = all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Carrier_Status` == "Proband"])
+ return(c(celltype=cell_type, low_ci=t_test_results$conf.int[1], high_ci=t_test_results$conf.int[2], p.value=t_test_results$p.value))}
+
+t_test_line_non <- function(cell_type){
+  print(cell_type)
+  print(all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Carrier_Status` == "Non-carrier"])
+  t_test_results <- t.test(all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Carrier_Status` != "Non-carrier"], y = all_data_melt$Tpm[all_data_melt$Cell_Type == cell_type & all_data_melt$`Carrier_Status` == "Non-carrier"])
+ return(c(celltype=cell_type, low_ci=t_test_results$conf.int[1], high_ci=t_test_results$conf.int[2], p.value=t_test_results$p.value))}
+```
+
+
+```{r, include=FALSE}
+# Point to your file (edit if it's elsewhere)
+f <- file.path(PROJECT_DIR, "files/pseudobulk_whippet/whippet_delta_out/TNFAIP3.delta.tsv")
+mainloc <- PROJECT_DIR
+#read in the metadata 
+supplementary_table1 <- read_excel(file.path(PROJECT_DIR, "files/supplementary_table1.xlsx"))
+supplementary_table1$Patient <- c("BROTHER",  "MOTHER", "FATHER", "P1_postSCTx","P1_preSCTx")
+supplementary_table1$Familial_Member_Prepost <- c("Brother",  "Mother", "Father", "Proband Post SC","Proband Pre SC")
+acc <- list(
+  "NM_001270507.2",
+  "NM_001270508.2",
+  "NM_006290.4",
+  "XM_005267119.1",
+  "XM_011536095.2",
+  "XM_011536096.3",
+  "XM_024446532.2",
+  "XM_024446533.2",
+  "XM_047419282.1",
+  "XM_047419283.1",
+  "XM_047419284.1",
+  "XM_047419285.1"
+)
+# acc <- list(
+#   "ENST00000612899",
+#   "ENST00000906240",
+#   "ENST00000906241",
+#   "ENST00000971894",
+#   "ENST00000906239",
+#   "ENST00000421450",
+#   "ENST00000906238",
+#   "ENST00000433680",
+#   "ENST00000906242",
+#   "ENST00000237289",
+#   "ENST00000420009",
+#   "ENST00000906237",
+#   "ENST00000971893",
+#   "ENST00000711061",
+#   "ENST00000698330",
+#   "ENST00000698329",
+#   "ENST00000485192"
+# )
+```
+
+
+```{r}
+# Define directory and file paths for gene level
+figureloc <- file.path(PROJECT_DIR, "results/figures/")
+dir <- paste0(mainloc, '/files/pseudobulk_whippet')
+head(supplementary_table1)
+
+```
+
+Loop through every whippet gene output and read into 
+```{r}
+
+files <- list.files(dir, pattern = "gene.tpm.gz", full.names = TRUE)
+table_name <- file.path(dir, "whippet_gene.tsv")
+
+# Read or create the table
+if (file.exists(table_name)) {
+  all_data_gene <- read.table(table_name, header = TRUE, sep = "\t", row.names = NULL)
+} else {
+  #map the fiunction process to every element in list of files and merge the otuputs to simplest df use applyr
+  all_data_gene <- lapply(files, process_file_gene)
+  #flatten and merge on isforom column
+  all_data_gene <- Reduce(function(x, y) merge(x, y, by = "Isoform", all = TRUE), all_data_gene)
+  #instead of cbind use merge on Isoform
+  write.table(all_data_gene, table_name, sep = "\t", row.names = FALSE, quote = FALSE)
+}
+
+
+files <- list.files(dir, pattern = "isoform.tpm.gz", full.names = TRUE)
+table_name <- file.path(dir, "whippet_isoform.tsv")
+
+
+# Read or create the table
+if (file.exists(table_name)) {
+  all_data_isoform <- read.table(table_name, header = TRUE, sep = "\t", row.names = NULL)
+} else {
+  #map the fiunction process to every element in list of files and merge the otuputs to simplest df use applyr
+  all_data_isoform <- lapply(files, process_file_isoform)
+  #flatten and merge on isforom column
+  all_data_isoform <- Reduce(function(x, y) merge(x, y, by = "Isoform", all = TRUE), all_data_isoform)
+  #instead of cbind use merge on Isoform
+  write.table(all_data_isoform, table_name, sep = "\t", row.names = FALSE, quote = FALSE)
+}
+
+files <- list.files(dir, pattern = "psi.gz", full.names = TRUE)
+table_name <- file.path(dir, "whippet_psi.tsv")
+
+
+# Read or create the table
+if (file.exists(table_name)) {
+  all_data_psi <- read.table(table_name, header = TRUE, sep = "\t", row.names = NULL)
+} else {
+  #map the fiunction process to every element in list of files and merge the otuputs to simplest df use applyr
+  all_data_psi <- lapply(files, process_file_psi)
+  #flatten and merge on isforom column
+  all_data_psi <- do.call(rbind.data.frame, all_data_psi)
+  #instead of cbind use merge on Isoform
+  write.table(all_data_psi, table_name, sep = "\t", row.names = FALSE, quote = FALSE)
+}
+
+#remove NA fom all_data_psi
+all_data_psi <- all_data_psi %>%
+    filter(!is.na(Type))
+
+```
+
+
+```{r, include=TRUE}
+# get all the genes ENSG00000118503 TNFAIP3
+#filter the isoforms for in list above 
+# all_data_filt <- all_data_gene %>% filter(Isoform %in% c("ENSG00000118503"))
+all_data_filt <- all_data_gene %>% filter(Isoform %in% c("TNFAIP3"))
+
+all_data_melt <- all_data_filt %>%
+  melt( id.vars = "Isoform", variable.name = "Sample", value.name = "Tpm")
+#remove anything after . in Sample
+all_data_melt$Sample <- gsub("\\..*", "", all_data_melt$Sample)
+
+```
+
+```{r, include=FALSE}
+#split the sample column take second sample
+all_data_melt$Patient <- sapply(strsplit(all_data_melt$Sample, "_"), "[", 2)
+#chekc if P1_preSCTx or P1_postSCTx 
+all_data_melt$Patient <- ifelse(grepl("P1_preSCTx", all_data_melt$Sample), "P1_preSCTx",
+                                    ifelse(grepl("P1_postSCTx", all_data_melt$Sample), "P1_postSCTx",  all_data_melt$Patient))
+#merge with supplementary table
+all_data_melt <- merge(all_data_melt, supplementary_table1, by = "Patient")
+
+#if else NK_cells B_cells Eosinophils CD8 CD4 Monocytes Erthyrocytes Neutrophils HSCs
+all_data_melt$Cell_Type <- ifelse(grepl("NK_cells", all_data_melt$Sample), "NK_cells",ifelse(grepl("B_cells", all_data_melt$Sample), "B_cells",ifelse(grepl("Eosinophils", all_data_melt$Sample), "Eosinophils",ifelse(grepl("CD8", all_data_melt$Sample), "CD8",ifelse(grepl("CD4", all_data_melt$Sample), "CD4",ifelse(grepl("Monocytes",all_data_melt$Sample), "Monocytes",ifelse(grepl("Erythrocytes",all_data_melt$Sample),"Erythrocytes",ifelse(grepl("Neutrophils", all_data_melt$Sample), "Neutrophils",ifelse(grepl("HSC", all_data_melt$Sample),"HSC", "NA")))))))))
+#remove NA 
+all_data_melt <- all_data_melt %>% filter(Cell_Type != "NA")
+
+all_data_melt$Carrier_Status <- ifelse(all_data_melt$Patient %in% c("BROTHER", "MOTHER"), "Carrier",
+                                        ifelse(all_data_melt$Patient %in% c("FATHER", "P1_postSCTx"), "Non-carrier",
+                                               ifelse(all_data_melt$Patient %in% c("P1_preSCTx"), "Proband", "NA")))
+
+```
+
+Plot the expression of the A20 mRNA across individuals
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+p <- ggplot(all_data_melt, aes(x = Cell_Type, y = Tpm, fill = `Familial_Member_Prepost`)) +
+  geom_col(position="dodge") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Expression of TNFAIP3 in different cell types",
+       x = "Cell Type",
+       y = "TPM") + #change palette
+  scale_fill_manual(values = c("#FC8B9F","#89B432","#F6E6BD", "#315A7B", "#31573F","#528BAC"))
+ggsave(paste(figureloc, "ap30celltype_geneexpression.pdf", sep = ""), plot = p)
+p
+```
+
+
+```{r, fig.width=8, fig.height=7, fig.align='center', out.width='95%'}
+
+
+# we'll test all pairs of Carrier_Status levels
+pairs_to_test <- list(
+  c("Non-carrier","Carrier"),
+  c("Non-carrier","Proband"),
+  c("Carrier","Proband")
+)
+
+summary_data <- all_data_melt %>%
+  group_by(Cell_Type, Carrier_Status) %>%
+  summarise(
+    mean_tpm = mean(Tpm, na.rm = TRUE),
+    # Count only non-missing values for accurate SE calculation
+    n = sum(!is.na(Tpm)),
+    sd_tpm = sd(Tpm, na.rm = TRUE),
+    se_tpm = sd_tpm / sqrt(n),
+    .groups = "drop"
+  )
+p <- ggplot(summary_data, aes(x = Cell_Type, y = mean_tpm, fill = Carrier_Status)) +
+  geom_col(position = position_dodge(0.9)) +
+  geom_errorbar(aes(ymin = mean_tpm - se_tpm,
+                    ymax = mean_tpm + se_tpm),
+                width = 0.2,
+                position = position_dodge(0.9)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(
+    title = "Expression of TNFAIP3 in different cell types",
+    x = "Cell Type",
+    y = "TPM ± SE"
+  ) +
+  scale_fill_manual(values = c("#FC8B9F","#89B432","#F6E6BD",
+                               "#315A7B","#31573F","#528BAC"))
+
+ggsave(paste0(figureloc, "ap30celltype_geneexpression_bar_sig.pdf"), plot = p)
+
+p
+```
+
+```{r}
+
+library(dplyr)
+library(lmerTest)   # lmer + Satterthwaite df
+library(emmeans)
+ 
+lmm_cells   <- c("CD8", "CD4", "NK_cells", "Monocytes", "B_cells")
+group_order <- c("Non-carrier", "Carrier", "Proband")
+ 
+emm_options(lmer.df = "satterthwaite")
+ 
+m_df <- all_data_melt %>%
+  filter(Cell_Type %in% lmm_cells) %>%
+  mutate(logTpm         = log2(as.numeric(as.character(Tpm))),
+         Cell_Type      = factor(Cell_Type, levels = lmm_cells),
+         Carrier_Status = factor(Carrier_Status, levels = group_order))
+ 
+# contrasts in the order/direction you want: first group minus second group
+con <- list("ProbandvCarrier"     = c( 0, -1, 1),   # Proband - Carrier
+            "CarriervNon-carrier" = c(-1,  1, 0),   # Carrier - Non-carrier
+            "ProbandvNon-carrier" = c(-1,  0, 1))   # Proband - Non-carrier
+ 
+sig_stars <- function(p) {
+  case_when(is.na(p) ~ NA_character_, p < 0.001 ~ "***", p < 0.01 ~ "**",
+            p < 0.05 ~ "*", TRUE ~ "ns")
+}
+ 
+tidy_contrasts <- function(ct_obj, celltype_col = NULL) {
+  s <- as.data.frame(summary(ct_obj, infer = c(TRUE, TRUE)))
+  data.frame(
+    celltype    = if (is.null(celltype_col)) "All" else as.character(s[[celltype_col]]),
+    log2FC      = s$estimate,
+    low_ci      = s$lower.CL,
+    high_ci     = s$upper.CL,
+    fold_change = 2^s$estimate,
+    p.value     = s$p.value,
+    signficant  = sig_stars(s$p.value),
+    Comparison  = as.character(s$contrast)
+  )
+}
+ 
+# ---- 1) overall model ------------------------------------------------------------
+fit_add <- lmer(logTpm ~ Cell_Type + Carrier_Status + (1 | Patient), data = m_df)
+print(summary(fit_add))   # expect "boundary (singular) fit": Patient variance ~0
+ 
+emm_add     <- emmeans(fit_add, ~ Carrier_Status)
+lmm_overall <- tidy_contrasts(contrast(emm_add, method = con, adjust = "holm"))
+ 
+# ---- 2) per-cell-type model -------------------------------------------------------
+fit_int <- lmer(logTpm ~ Cell_Type * Carrier_Status + (1 | Patient), data = m_df)
+print(anova(fit_int))     # tests whether the group effect differs between cell types
+ 
+emm_int      <- emmeans(fit_int, ~ Carrier_Status | Cell_Type)
+lmm_celltype <- tidy_contrasts(contrast(emm_int, method = con, adjust = "holm"),
+                               celltype_col = "Cell_Type")
+ 
+print(lmm_overall)
+print(lmm_celltype)
+ 
+write.csv(bind_rows(lmm_overall, lmm_celltype), file.path(PROJECT_DIR, "results/tables/SuppTable14_TNFAIP3_LMM.csv"), row.names = FALSE)
+```
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%' , echo =FALSE}
+
+# ---- settings ---------------------------------------------------------------
+# All label vectors are NAMED, so a label can never end up on the wrong bar or cell type.
+cell_order  <- c("CD8", "CD4", "NK_cells", "Monocytes", "B_cells")
+cell_labels <- c(CD8 = "CD8+ T-cells", CD4 = "CD4+ T-cells", NK_cells = "NK-cells",
+                 Monocytes = "Monocytes", B_cells = "B-cells", HSC = "HSC")
+ 
+group_order  <- c("Non-carrier", "Carrier", "Proband")
+group_labels <- c("Non-carrier" = "Non-carrier (n=2, father, post-SCTx)",
+                  "Carrier"     = "Carrier (n=2, mother & brother)",
+                  "Proband"     = "Proband (n=1)")
+group_cols   <- c("Non-carrier" = "#BF7BAE", "Carrier" = "#3977B0", "Proband" = "#3A5742")
+ 
+member_order  <- c("Father", "Proband Post SC", "Mother", "Brother", "Proband Pre SC")
+member_shapes <- c("Father" = 21, "Proband Post SC" = 24, "Mother" = 22,
+                   "Brother" = 23, "Proband Pre SC" = 25)
+member_labels <- c("Father" = "Father", "Proband Post SC" = "Proband post-SCT (donor-derived)",
+                   "Mother" = "Mother", "Brother" = "Brother", "Proband Pre SC" = "Proband (pre-SCT)")
+ 
+show_celltype_brackets <- TRUE    # per-cell-type brackets from the LMM
+show_ns                <- FALSE   # TRUE = also draw brackets labelled "ns"
+ 
+dodge_w <- 0.8   # dodge width shared by bars, error bars, points and stars
+ 
+# ---- data ---------------------------------------------------------------------
+plot_df <- all_data_melt %>%
+  mutate(Tpm = as.numeric(as.character(Tpm))) %>%
+  filter(Cell_Type %in% cell_order) %>%
+  mutate(Cell_Type      = factor(Cell_Type, levels = cell_order),
+         Carrier_Status = factor(Carrier_Status, levels = group_order))
+ 
+summary_df <- plot_df %>%
+  group_by(Cell_Type, Carrier_Status) %>%
+  summarise(mean_tpm = mean(Tpm), n = n(),
+            se = ifelse(n() > 1, sd(Tpm) / sqrt(n()), NA_real_),   # no bar when n = 1
+            .groups = "drop")
+
+# bracket geometry: which bars each comparison joins, and which row it sits on
+comparisons <- data.frame(
+  Comparison = c("CarriervNon-carrier", "ProbandvCarrier", "ProbandvNon-carrier"),
+  g1         = c("Non-carrier",         "Carrier",         "Non-carrier"),
+  g2         = c("Carrier",             "Proband",         "Proband"),
+  level      = c(1, 2, 3)
+)
+offsets <- setNames(c(-dodge_w / 3, 0, dodge_w / 3), group_order)   # bar centres within a cell type
+y_max   <- max(plot_df$Tpm, summary_df$mean_tpm + coalesce(summary_df$se, 0))
+step    <- 0.08 * y_max
+tick    <- 0.02 * y_max
+gap     <- 0.03
+ 
+tops <- plot_df %>% group_by(Cell_Type) %>% summarise(top_pt = max(Tpm), .groups = "drop") %>%
+  left_join(summary_df %>% group_by(Cell_Type) %>%
+              summarise(top_bar = max(mean_tpm + coalesce(se, 0)), .groups = "drop"),
+            by = "Cell_Type") %>%
+  mutate(top = pmax(top_pt, top_bar), celltype = as.character(Cell_Type))
+ 
+brackets <- lmm_celltype %>%
+  filter(show_celltype_brackets, !is.na(signficant), show_ns | signficant != "ns") %>%
+  left_join(comparisons, by = "Comparison") %>%
+  left_join(tops %>% dplyr::select(celltype, top), by = "celltype") %>%
+  mutate(xc       = match(celltype, cell_order),
+         x1       = xc + offsets[g1] + gap,
+         x2       = xc + offsets[g2] - gap,
+         y        = top + step * (level - 0.4),
+         txt_y    = y + 0.01 * y_max,
+         txt_size = ifelse(signficant == "ns", 3, 5))
+ 
+# subtitle: overall result irrespective of cell type
+fmt_p <- function(p) ifelse(p < 0.001, "p < 0.001", paste0("p = ", formatC(p, format = "f", digits = 3)))
+overall_txt <- paste0(
+  "Linear mixed model, all cell types: ",
+  paste0(c("Proband vs Carrier", "Carrier vs Non-carrier", "Proband vs Non-carrier"), " ",
+         fmt_p(lmm_overall$p.value[match(c("ProbandvCarrier", "CarriervNon-carrier",
+                                           "ProbandvNon-carrier"), lmm_overall$Comparison)]),
+         collapse = "; "))
+ 
+# ---- plot ---------------------------------------------------------------------
+dodge <- position_dodge(width = dodge_w)
+ 
+p <- ggplot(summary_df, aes(x = Cell_Type, y = mean_tpm, fill = Carrier_Status)) +
+  geom_col(position = dodge, width = 0.75, colour = "grey20", linewidth = 0.3) +
+  geom_errorbar(aes(ymin = mean_tpm - se, ymax = mean_tpm + se),
+                position = dodge, width = 0.25, linewidth = 0.5, colour = "black",
+                na.rm = TRUE) +
+  geom_point(data = plot_df,
+             aes(x = Cell_Type, y = Tpm, group = Carrier_Status, shape = Familial_Member_Prepost),
+             position = position_jitterdodge(jitter.width = 0.12, dodge.width = dodge_w, seed = 1),
+             fill = "white", colour = "black", size = 2.2, stroke = 0.5,
+             inherit.aes = FALSE) +
+  geom_segment(data = brackets, aes(x = x1, xend = x2, y = y, yend = y),
+               linewidth = 0.4, inherit.aes = FALSE) +
+  geom_segment(data = brackets, aes(x = x1, xend = x1, y = y, yend = y - tick),
+               linewidth = 0.4, inherit.aes = FALSE) +
+  geom_segment(data = brackets, aes(x = x2, xend = x2, y = y, yend = y - tick),
+               linewidth = 0.4, inherit.aes = FALSE) +
+  geom_text(data = brackets, aes(x = (x1 + x2) / 2, y = txt_y, label = signficant, size = txt_size),
+            vjust = 0, inherit.aes = FALSE) +
+  scale_size_identity() +
+  scale_x_discrete(labels = function(x) cell_labels[x]) +
+  scale_fill_manual(values = group_cols, breaks = group_order,
+                    labels = group_labels[group_order], name = "Carrier Status") +
+  scale_shape_manual(values = member_shapes, breaks = member_order,
+                     labels = member_labels[member_order], name = "Individuals") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = "Cell Type", y = "TNFAIP3 Expression\n(TPM, Mean ± SE)", subtitle = overall_txt) +
+  guides(fill = guide_legend(order = 1), shape = guide_legend(order = 2)) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "right",
+        axis.text.x = element_text(colour = "black", angle = 45, hjust = 1),
+        axis.text.y = element_text(colour = "black"),
+        plot.subtitle = element_text(size = 9))
+ 
+print(p)
+ 
+ggsave(file.path(PROJECT_DIR, "results/figures/TNFAIP3_TPM_barplot.pdf"), p, width = 8, height = 4.5)
+ggsave(file.path(PROJECT_DIR, "results/figures/TNFAIP3_TPM_barplot.png"), p, width = 8, height = 4.5, dpi = 300) 
+```
+
+```{r}
+
+ 
+value_col      <- "Tpm"
+excluded_cells <- c("Eosinophils", "Neutrophils", "Erythrocytes")
+ 
+all_data_melt[[value_col]] <- as.numeric(as.character(all_data_melt[[value_col]]))
+ 
+# ---- one comparison, one row per cell type ----------------------------------
+# ref, test: vectors of Carrier_Status values making up each side.
+# If ref has a single value for a cell type (the proband), a one-sample t-test of
+# the test group against that value is used, so the CI is the CI of the test group's mean.
+# Otherwise a Welch two-sample t-test is used, and the CI is mean(test) - mean(ref).
+compare_groups <- function(data, ref, test, label) {
+  data <- data %>% filter(!Cell_Type %in% excluded_cells)
+ 
+  rows <- lapply(unique(data$Cell_Type), function(ct) {
+    a <- data[[value_col]][data$Cell_Type == ct & data$Carrier_Status %in% ref]
+    b <- data[[value_col]][data$Cell_Type == ct & data$Carrier_Status %in% test]
+ 
+    res <- tryCatch(
+      if (length(a) == 1) t.test(b, mu = a) else t.test(b, a),
+      error = function(e) NULL   # e.g. fewer than 2 values in a group -> NA row
+    )
+ 
+    data.frame(
+      celltype = ct,
+      low_ci   = if (is.null(res)) NA_real_ else res$conf.int[1],
+      high_ci  = if (is.null(res)) NA_real_ else res$conf.int[2],
+      p.value  = if (is.null(res)) NA_real_ else res$p.value,
+      n_ref    = length(a),
+      n_test   = length(b)
+    )
+  })
+ 
+  bind_rows(rows) %>%
+    mutate(signficant     = case_when(is.na(p.value) ~ NA_character_, p.value < 0.001 ~ "***",
+                                     p.value < 0.01 ~ "**", p.value < 0.05 ~ "*", TRUE ~ "ns"),
+           Carrier_Status = label) %>%
+    dplyr::select(celltype, low_ci, high_ci, p.value, signficant, Carrier_Status, n_ref, n_test)
+}
+ 
+# ---- comparisons ---------------------------------------------------------------
+all_data_melt_test_car <- bind_rows(
+  # Proband vs all four relatives. This is what your old "ProbandvNon-carrier"
+  # rows actually were (and what the Fig. 2C legend describes).
+  compare_groups(all_data_melt, "Proband", c("Carrier", "Non-carrier"), "ProbandvFamily"),
+ 
+  # Proband vs non-carriers only (father + post-SC). B cells will be NA: only one non-carrier value.
+  compare_groups(all_data_melt, "Proband", "Non-carrier", "ProbandvNon-carrier"),
+ 
+  # Proband vs carriers only (mother + brother)
+  compare_groups(all_data_melt, "Proband", "Carrier", "ProbandvCarrier"),
+ 
+  # All variant carriers incl. proband vs non-carriers. This is what your old
+  # "NonCarriervCarrier" rows actually were.
+  compare_groups(all_data_melt, "Non-carrier", c("Carrier", "Proband"), "AllCarriersvNon-carrier"),
+ 
+  # Carriers (mother + brother, excluding proband) vs non-carriers
+  compare_groups(all_data_melt, "Non-carrier", "Carrier", "CarriervNon-carrier")
+)
+ 
+print(all_data_melt_test_car)
+ 
+
+```
+
+
+
+
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#plot the data
+all_data_melt_filtered <- all_data_melt %>% 
+  filter(Cell_Type != "Eosinophils" & Cell_Type != "Neutrophils" & Cell_Type != "Erythrocytes")
+all_data_melt_filtered$not_proband <- ifelse(all_data_melt_filtered$Patient == "P1_preSCTx", "Proband", "Not Proband")
+p <- ggviolin(all_data_melt_filtered %>% filter(not_proband!="Proband"), x = "Cell_Type", y = "Tpm", fill="Cell_Type",
+         palette = c("#F6E6BD", "#315A7B", "#31573F","#528BAC","#FC8B9F","#89B432"),
+         add = "boxplot", add.params = list(fill = "white"))
+#add barplot of the P1_preSCTx
+p <- p + geom_bar(data = all_data_melt_filtered %>% filter(not_proband=="Proband"), aes(x = Cell_Type, y = Tpm), stat = "summary", fun = "mean", alpha = 0.5)
+p <- p + labs(title = "Expression of TNFAIP3 in different cell types",
+       x = "Cell Type",
+       y = "TPM") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+#create empty dataframe with dimensions 5
+#calculate the one sided t-test for each cell type comparing
+#remove Neutrophil, Eosinophils,Erythrocytes  from unique(all_data_melt$Cell_Type)
+all_data_melt_test <- data.frame(t(sapply(unique(all_data_melt_filtered$Cell_Type) , t_test_line)))
+all_data_melt_test$significant <- ifelse(all_data_melt_test$p.value < 0.001, "***", ifelse(all_data_melt_test$p.value < 0.01, "**", ifelse(all_data_melt_test$p.value < 0.05, "*", "n.s.")))
+
+#add manual significance labels 
+p <- p + geom_text(data = all_data_melt_test, aes(x = celltype, y = 250, label = significant), hjust = 0, vjust = 0, size = 3)
+#save p 
+ggsave(paste(figureloc, "6_ap30celltype_geneexpression_violin.pdf", sep = ""), plot = p)
+p
+#save dataframe 
+write.table(all_data_melt_test, file = paste(figureloc, "4_ap30pvalue_geneexpression.txt", sep = ""), sep = "\t", row.names = FALSE, quote = FALSE)
+#add the results to the plot 
+```
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+
+#filter for Isoforms that begin with TNFAIP3
+all_data_filt <- all_data_isoform %>% filter(Isoform %in% acc)
+all_data_melt <- all_data_filt %>%
+  melt( id.vars = "Isoform", variable.name = "Sample", value.name = "Tpm")
+#remove anything after . in Sample
+all_data_melt$Sample <- gsub("\\..*", "", all_data_melt$Sample)
+#split the sample column take second sample
+```
+
+
+
+```{r, include=FALSE}
+
+all_data_melt$Patient <- sapply(strsplit(all_data_melt$Sample, "_"), "[", 2)
+all_data_melt$Patient <- ifelse(grepl("P1_preSCTx", all_data_melt$Sample), "P1_preSCTx",
+                                    ifelse(grepl("P1_postSCTx", all_data_melt$Sample), "P1_postSCTx",  all_data_melt$Patient))
+#if else NK_cells B_cells Eosinophils CD8 CD4 Monocytes Erthyrocytes Neutrophils HSCs
+all_data_melt$Cell_Type <- ifelse(grepl("NK_cells", all_data_melt$Sample), "NK_cells",ifelse(grepl("B_cells", all_data_melt$Sample), "B_cells",ifelse(grepl("Eosinophils", all_data_melt$Sample), "Eosinophils",ifelse(grepl("CD8", all_data_melt$Sample), "CD8",ifelse(grepl("CD4", all_data_melt$Sample), "CD4",ifelse(grepl("Monocytes",all_data_melt$Sample), "Monocytes",ifelse(grepl("Erythrocytes",all_data_melt$Sample),"Erythrocytes",ifelse(grepl("Neutrophils", all_data_melt$Sample), "Neutrophils",ifelse(grepl("HSC", all_data_melt$Sample),"HSC", "NA")))))))))
+
+
+all_data_melt$Carrier_Status <- ifelse(all_data_melt$Patient %in% c("BROTHER", "MOTHER"), "Carrier",
+                                        ifelse(all_data_melt$Patient %in% c("FATHER", "P1_postSCTx"), "Non-carrier",
+                                               ifelse(all_data_melt$Patient %in% c("P1_preSCTx"), "Proband", "NA")))
+
+```
+
+Check that there is a minimum TPM of 1 
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#plot the data 
+p <- all_data_melt %>% 
+  # Group by Isoform to evaluate the condition per isoform
+  dplyr::group_by(Isoform) %>% 
+  # Filter for isoforms that have >= 1 TPM in at least 3 distinct cell types
+  dplyr::filter(n_distinct(Cell_Type[Tpm >= 1]) >= 3) %>% 
+  # Ungroup to prevent downstream issues with ggplot
+  dplyr::ungroup() %>% 
+  
+  # Plotting
+  ggplot(aes(x = Cell_Type, y = Tpm, fill = Cell_Type)) +
+  geom_boxplot() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  facet_wrap(~Isoform, scales = "free_y") +
+  labs(title = "Expression of TNFAIP3 isoforms in different cell types",
+       x = "Cell Type",
+       y = "TPM") +
+  theme(legend.position = "none")
+
+# Save the plot
+ggsave(paste(figureloc, "4_ap30celltype_isoformexpression.pdf", sep = ""), plot = p)
+
+# View the plot
+p
+```
+
+
+
+Check that there is a minimum TPM of 1 
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+p <- all_data_melt %>% 
+  # Group by Isoform to evaluate the condition per isoform
+  dplyr::group_by(Isoform) %>% 
+  # Filter for isoforms that have >= 1 TPM in at least 3 distinct cell types
+  dplyr::filter(n_distinct(Cell_Type[Tpm >= 1]) >= 3) %>% 
+  # Ungroup to prevent downstream issues with ggplot
+  dplyr::ungroup() %>% 
+  
+  # Set explicit order for Carrier Status
+  # (Make sure the spelling matches your exact dataframe values, e.g., "Carrier" vs "carrier")
+  dplyr::mutate(Carrier_Status = factor(Carrier_Status, 
+                                        levels = c("Non-carrier", "Carrier", "Proband"))) %>% 
+  
+  # Plotting
+  ggplot(aes(x = Carrier_Status, y = Tpm, fill = Carrier_Status)) +
+  geom_boxplot() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  facet_wrap(~Isoform, scales = "free_y") +
+  labs(title = "Expression of TNFAIP3 isoforms in different cell types",
+       x = "Carrier Status",
+       y = "TPM") +
+  theme(legend.position = "none")
+
+# Save the plot
+ggsave(paste(figureloc, "4_ap30celltype_isoformexpression_Carrier_Status.pdf", sep = ""), plot = p)
+
+# View the plot
+p
+```
+
+```{r, include=FALSE}
+all_data_melt$Patient <- factor(all_data_melt$Patient, levels = c("P1_preSCTx", "P1_postSCTx","BROTHER", "MOTHER", "FATHER" ))
+#map the BROTHER to brother MOTHER to Mother FATHER to Father P1_postSCTx to proband Post SC and 
+all_data_melt$family_member <- ifelse(all_data_melt$Patient == "P1_preSCTx","Proband",
+                                      ifelse(all_data_melt$Patient == "P1_postSCTx","Proband Post SC",
+                                             ifelse(all_data_melt$Patient == "BROTHER","Brother",
+                                             ifelse(all_data_melt$Patient == "MOTHER","Mother",
+                                             ifelse(all_data_melt$Patient == "FATHER","Father","NA")))))
+```
+
+```{r}
+
+all_data_melt <- all_data_melt %>% filter(Cell_Type %in% c("CD4", "CD8", "B_cells", "Monocytes", "NK_cells"))
+for (celltype in unique(all_data_melt$Cell_Type)){
+  p <- ggplot(all_data_melt %>% filter(Cell_Type==celltype), aes(x = family_member, y = Tpm, fill = family_member)) +
+    geom_col() +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    facet_wrap(~Isoform, scales = "free_y") +
+    labs(title = paste0("Expression of TNFAIP3 isoforms in different patients in",celltype),
+         x = "Individual",
+         y = "TPM") +
+    theme(legend.position = "none")
+  #save p 
+  ggsave(paste(figureloc, "4_transcript_specific_expression",celltype, ".pdf", sep = ""), plot = p)
+  p
+}
+
+```
+
+
+
+
+Just do a plot doing percentage of each isoform in each cell type relativ eto the total TPM for that cell type.
+All transcripts code for the same protein. And all have the same intronic loci.
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#group by cell type and isoform and relative TPM 
+#order put P1_preSCTx first
+all_data_melt_grouped <- all_data_melt %>% group_by(family_member) %>% mutate(proportion = Tpm/sum(Tpm))
+#plot the proportion
+p <- ggplot(all_data_melt_grouped, aes(x = family_member, y = proportion, fill = Isoform)) +
+  geom_col(position = "fill") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Proportion of TNFAIP3 isoforms in different cell types",
+       x = "Individual",
+       y = "Proportion") +
+  facet_wrap(~Cell_Type, scales = "free_y")
+ggsave(paste(figureloc, "4_proportionisoforms.pdf", sep = ""), plot = p)
+
+p
+
+
+```
+I want to see PSI 
+Repeat tbut with total stacked
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#group by cell type and isoform and relative TPM 
+#order put P1_preSCTx first
+all_data_melt_grouped <- all_data_melt %>% group_by(family_member) %>% mutate(sum = sum(Tpm)) 
+#plot the proportion
+p <- ggplot(all_data_melt, aes(x = family_member, y = Tpm, fill = Isoform)) +
+  geom_col(position = "stack") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Proportion of TNFAIP3 isoforms in different cell types",
+       x = "Individual",
+       y = "Tpm") +
+  facet_wrap(~Cell_Type, scales = "free_y")
+ggsave(paste(figureloc, "4_totalisoforms.pdf", sep = ""), plot = p)
+
+p
+
+#save all_data_melt
+write.csv(all_data_melt, file= paste0(mainloc,"/files/transcriptlevel_tnfaip3.csv"))
+```
+
+Now just do the PSI values 
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+# ---- Setup ----
+
+# Read & normalize column names
+df <- readr::read_tsv(f, show_col_types = FALSE)
+names(df) <- tolower(names(df))
+#select the first five exons
+# If deltap­si missing, compute from psi_a - psi_b (if present)
+if (!"deltapsi" %in% names(df) && all(c("psi_a","psi_b") %in% names(df))) {
+  df$deltapsi <- df$psi_a - df$psi_b
+}
+
+# Build a readable event label (coord > node > row)
+df <- df %>%
+  mutate(event = case_when(
+    "coord" %in% names(df) & !is.na(coord) ~ as.character(coord),
+    "node"  %in% names(df) & !is.na(node)  ~ paste0("Node_", node),
+    TRUE ~ paste0("row_", row_number())
+  ))
+
+# Coerce key numeric columns just in case
+num_cols <- intersect(c("psi_a","psi_b","deltapsi","probability"), names(df))
+df[num_cols] <- lapply(df[num_cols], function(x) suppressWarnings(as.numeric(x)))
+
+# Ensure we have a celltype column
+if (!"celltype" %in% names(df)) {
+  stop("No 'CellType' column found. If your first column is the cell type, rename it to 'CellType' before running.")
+}
+
+#remove eosinophils  and Ertuhrocytes 
+df <- df %>% filter(celltype != "Eosinophils" & celltype != "Erythrocytes" )
+# ---- Plot 1: ΔΨ by cell type, faceted by event ----
+p_delta <- ggplot(df, aes(x = reorder(celltype, deltapsi), y = deltapsi, fill = if ("type" %in% names(df)) type else NULL)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~ event, scales = "free_y") +
+  labs(title = "TNFAIP3 ΔΨ across cell types", x = "Cell type", y = "ΔΨ (A − B)", fill = "Event type") +
+  theme_bw()
+print(p_delta)
+
+# ---- Plot 2: Ψ_A vs Ψ_B scatter (if available) ----
+if (all(c("psi_a","psi_b") %in% names(df))) {
+  p_scatter <- ggplot(df, aes(x = psi_b, y = psi_a, color = celltype, size=node, shape = if ("type" %in% names(df)) type else NULL)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dotted") +
+    geom_point( alpha = 0.9) +
+    coord_equal(xlim = c(0,1), ylim = c(0,1)) +
+    labs( x = "Ψ Non-carriers", y = "Ψ Carriers (Including Proband)", color = "Cell type", shape = "Event type") +
+    theme_bw()
+  print(p_scatter)
+}
+
+```
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+
+# ---- Plot 3: |ΔΨ| vs Probability (whippet-style thresholds) ----
+if (all(c("deltapsi","probability") %in% names(df))) {
+  p_volcano <- ggplot(df, aes(x = abs(deltapsi), y = probability, color = celltype)) +
+    geom_point(alpha = 0.9) +
+    geom_vline(xintercept = 0.1, linetype = "dashed") +
+    geom_hline(yintercept = 0.9, linetype = "dashed") +
+    labs(title = "TNFAIP3 |ΔΨ| vs Probability", x = "|ΔΨ|", y = "Probability", color = "Cell type") +
+    theme_bw()
+  print(p_volcano)
+}
+
+```
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#change df$node to discrete
+df$node <- as.factor(df$node)
+
+# ---- Plot 3: |ΔΨ| vs Probability (whippet-style thresholds) ----
+if (all(c("deltapsi","probability") %in% names(df))) {
+  p_volcano <- df %>% 
+    filter(type=="CE") %>% 
+    ggplot( aes(x = abs(deltapsi), y = probability,shape=type, color = celltype)) +
+    geom_point(alpha = 0.9) +
+    geom_vline(xintercept = 0.1, linetype = "dashed") +
+    geom_hline(yintercept = 0.9, linetype = "dashed") +
+    labs(title = "TNFAIP3 |ΔΨ| vs Probability", x = "|ΔΨ| Carriers (Including Proband) v Non-carriers", y = "Probability", color = "Cell type") +
+    theme_bw() 
+
+  print(p_volcano)
+  
+}
+```
+
+
+1.	Exon 1:  
+a.	Canonical transcript (TNFAIP3-201) (ENSE00001013057): chr6:137867444-137867494
+b.	Upstream of AD site (TNFAIP3-202) (ENSE00001680250): chr 6: chr6:137867322-137867518
+2.	Exon 2 shared with most transcripts (ENSE00003895243): chr6:137871213-137871522
+
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#change df$node to discrete
+df$node <- as.factor(df$node)
+
+# ---- Plot 3: |ΔΨ| vs Probability (whippet-style thresholds) ----
+if (all(c("deltapsi","probability") %in% names(df))) {
+  p_volcano <- ggplot(df, aes(x = abs(deltapsi), y = probability,shape=type, color = celltype)) +
+    geom_point(alpha = 0.9) +
+    geom_vline(xintercept = 0.1, linetype = "dashed") +
+    geom_hline(yintercept = 0.9, linetype = "dashed") +
+    labs(title = "TNFAIP3 |ΔΨ| vs Probability", x = "|ΔΨ| Carriers (Including Proband) v Non-carriers", y = "Probability", color = "Cell type") +
+    theme_bw() 
+  
+  #add a label for signficant events
+  p_volcano <- p_volcano + ggrepel::geom_text_repel(data = df %>% filter(probability > 0.9 & abs(deltapsi) > 0.1),
+                                           aes(label = paste0( node)),
+                                           size = 3,
+                                           box.padding = 0.3,
+                                           point.padding = 0.5,
+                                           max.overlaps = Inf)
+  print(p_volcano)
+  
+}
+```
+
+
+#print the only one that was above 0.9 probability and delta psi > 0.1.
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+print(df %>% dplyr::filter(probability > 0.9 & abs(deltapsi) > 0.1))
+```
+
+
+
+
+
+chr6:137,871,192-137,871,216
+TTTTTTCCTTTCCTTTTCAGGTG
+ch6:137871211 A>G
+TTTTTTCCTTTCCTTTTCGGGTG
+
+```{r, include=FALSE}
+splice_sites_exons <- read.table(paste0(mainloc,"/files/fordownload/3_splice_sites_exons_add_results.txt"), header = FALSE, sep = "\t", row.names = NULL)
+```
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#change the column names
+colnames(splice_sites_exons) <- c( "Sequence","Splice_Site_Strength_Change")
+#make a distribution plot
+p <- ggplot(splice_sites_exons, aes(x = Splice_Site_Strength_Change)) +
+  geom_histogram(fill = "blue", color = "black", alpha = 0.7) +
+  labs(title = "Distribution of Splice Site Strength Changes",
+       x = "Splice Site Strength Change",
+       y = "Frequency") +
+  theme_minimal()
+#put a vline at the values for TTTTTTTCCTTTCCTTTTCAGGT and TTTTTTTCCTTTCCTTTTCGGGT
+#signifiying that this is the canonical and the mutant
+x_lab <- splice_sites_exons$Splice_Site_Strength_Change[splice_sites_exons$Sequence == "TTTTTTCCTTTCCTTTTCAGGTG"]
+x_lab_mut <- splice_sites_exons$Splice_Site_Strength_Change[splice_sites_exons$Sequence == "TTTTTTCCTTTCCTTTTCGGGTG"]
+p <- p + geom_vline(xintercept = x_lab, linetype = "dashed", color = "black") +
+  geom_vline(xintercept = x_lab_mut, linetype = "dashed", color = "darkgreen") +
+  annotate("text", x = x_lab, y = 450, label = "Canonical", color = "black", angle = 90, vjust = -0.5) +
+  annotate("text", x = x_lab_mut, y = 500, label = "Mutant", color = "darkgreen", angle = 90, vjust = -0.5) + #remove outliers 
+  xlim(min(splice_sites_exons$Splice_Site_Strength_Change[splice_sites_exons$Splice_Site_Strength_Change > -5]), max(splice_sites_exons$Splice_Site_Strength_Change[splice_sites_exons$Splice_Site_Strength_Change < 20]))
+#calculate whether the difference between the two lines is significant
+mean_bg <- mean(splice_sites_exons$Splice_Site_Strength_Change)
+sd_bg   <- sd(splice_sites_exons$Splice_Site_Strength_Change)
+
+z_mutant <- (x_lab_mut - mean_bg) / sd_bg
+z_canonical <- (x_lab - mean_bg) / sd_bg
+
+p_mutant <- 2 * (1 - pnorm(abs(z_mutant)))      # two-sided p-value
+p_canonical <- 2 * (1 - pnorm(abs(z_canonical)))
+
+cat(sprintf("Mutant: z = %.2f, p = %.3e\n", z_mutant, p_mutant))
+cat(sprintf("Canonical: z = %.2f, p = %.3e\n", z_canonical, p_canonical))
+
+#find delta 
+delta <- x_lab_mut - x_lab
+```
+
+```{r, include=FALSE}
+splice_sites_exons <- read.table(paste0(mainloc,"/files/fordownload/5_splice_sites_exons_results.txt"), header = FALSE, sep = "\t", row.names = NULL)
+```
+
+
+```{r, fig.width=12, fig.height=8, fig.align='center', out.width='95%'}
+#change the column names
+colnames(splice_sites_exons) <- c( "Sequence","Splice_Site_Strength_Change")
+#make a distribution plot
+p <- ggplot(splice_sites_exons, aes(x = Splice_Site_Strength_Change)) +
+  geom_histogram(binwidth = 0.1, fill = "blue", color = "black", alpha = 0.7) +
+  labs(title = "Distribution of Splice Site Strength Changes",
+       x = "Splice Site Strength Change",
+       y = "Frequency") +
+  theme_minimal()
+p
+```
+```
+
+
+

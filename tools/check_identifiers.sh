@@ -57,7 +57,8 @@ n_names=$(list_files | grep -c -i -E "$RE")
 if [[ "$n_names" -gt 0 ]]; then echo "Identifiers found in $n_names file name(s)."; fail=1; fi
 
 if [[ $in_git -eq 1 ]] && git rev-parse HEAD >/dev/null 2>&1; then
-  n_hist=$(git log --all -p --no-color 2>/dev/null | grep -c -i -E "$RE")
+  # embedded figures (base64) are removed first, as for the files above
+  n_hist=$(git log --all -p --no-color 2>/dev/null | LC_ALL=C sed -E 's#data:[A-Za-z0-9/+.-]+;base64,[A-Za-z0-9+/=]+##g' | grep -a -c -i -E "$RE")
   n_hist_names=$(git log --all --name-only --format= 2>/dev/null | grep -c -i -E "$RE")
   if [[ $((n_hist + n_hist_names)) -gt 0 ]]; then
     echo "Identifiers found in git history: $n_hist line(s), $n_hist_names file name(s). Rewrite history before pushing."

@@ -6,7 +6,7 @@
 #
 # Run from anywhere, on the machine that holds the data and the pipeline results:
 #   Rscript tools/render_reports.R                       # all analysis notebooks, in analysis order
-#   Rscript tools/render_reports.R analysis/r_analysis/3_analysis.Rmd ...   # only the listed notebooks
+#   Rscript tools/render_reports.R analysis/01_cells/04_composition_and_correlation.Rmd ...   # only the listed notebooks
 #   Rscript tools/render_reports.R --skip-existing       # leave notebooks that already have a report
 #   Rscript tools/render_reports.R --pipeline            # also re-knit pipeline/01-04 (re-runs the pipeline: hours)
 #
@@ -15,18 +15,17 @@
 # Without --pipeline, HTML already knitted in pipeline/ (from run_pipeline.sh or RStudio) is copied to
 # reports/pipeline/.
 #
-# Notebooks run in analysis order (1, 2, 3, ... 17). Note: r_analysis/2_clustering_confirmation.Rmd and
-# 3_analysis.Rmd rewrite results/objects/03_* and 04_*, the objects the later notebooks read.
+# Notebooks run part by part (analysis/01_cells, 02_tnfaip3, ...). Note: 01_cells/03_celltype_annotation.Rmd and
+# 01_cells/04_composition_and_correlation.Rmd rewrite results/objects/03_* and 04_*, the objects the later parts read.
+# analysis/06_not_in_paper is only knitted when a notebook is named on the command line.
 # A notebook that fails is reported and skipped; the others still run. The summary goes to
 # results/render_log.tsv (git-ignored, as error messages can contain local paths).
 #
 # Before committing, run:  bash tools/check_identifiers.sh
 # Rendered output prints data, file paths and sample names, so check it every time.
 
-# Not knitted for the public site:
-#   7_snp_visualisation.Rmd prints individual germline variant calls;
-#   15_alignment.Rmd is a stub whose input (alignment_tnf.fa) is not in the project.
-NOT_PUBLISHED <- c("analysis/scripts/7_snp_visualisation.Rmd", "analysis/r_analysis/15_alignment.Rmd")
+# Not knitted for the public site: prints individual germline variant calls.
+NOT_PUBLISHED <- "analysis/02_tnfaip3/03_variants_and_allele_specific_expression.Rmd"
 
 args <- commandArgs(trailingOnly = TRUE)
 skip_existing <- "--skip-existing" %in% args
@@ -61,14 +60,10 @@ if (!rmarkdown::pandoc_available("2.8")) {
          "or point RSTUDIO_PANDOC at the folder that holds it; in RStudio, Sys.getenv(\"RSTUDIO_PANDOC\") shows RStudio's copy.")
 }
 
-# Analysis order: by leading number, then name with "_" sorting after the end of a shorter name, so that
-# 2_clustering runs before 2_clustering_confirmation whatever the locale.
-by_number <- function(f) f[order(as.numeric(sub("^(\\d+).*", "\\1", basename(f))),
-                                 tools::file_path_sans_ext(basename(f)), method = "radix")]
+# Analysis order: part folder, then notebook number (radix = the same order in every locale)
 notebooks <- if (length(args)) args else
   setdiff(c(if (with_pipeline) sort(Sys.glob("pipeline/*.Rmd")),
-            by_number(Sys.glob("analysis/r_analysis/*.Rmd")),
-            by_number(Sys.glob("analysis/scripts/*.Rmd"))), NOT_PUBLISHED)
+            sort(Sys.glob("analysis/0[1-5]_*/*.Rmd"), method = "radix")), NOT_PUBLISHED)
 for (d in c("results/figures/monopgen", "results/tables", "results/pseudobulk", "results/objects"))
   dir.create(file.path(ROOT, d), recursive = TRUE, showWarnings = FALSE)
 if (!dir.exists(file.path(ROOT, "files")))

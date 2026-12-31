@@ -1,0 +1,330 @@
+---
+title: "2.1 TNFAIP3 transcript structure"
+output: pdf_document
+date: "2025-08-12"
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+```
+
+
+Homo_sapiens.GRCh38.102.gtf
+
+```{r setup, include=FALSE}
+library(org.Hs.eg.db)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+
+library(tidyverse)
+library(GenomicFeatures)
+library(GenomicRanges)
+library(rtracklayer)
+library(AnnotationDbi)
+
+```
+
+
+
+
+```{r}
+
+
+# --------- Inputs (edit these paths) ------------------------
+gtf_file <- Sys.getenv("ENSEMBL_GTF", file.path(PROJECT_DIR, "files/reference/Homo_sapiens.GRCh38.102.gtf"))  # Ensembl GRCh38 release 102 GTF (same build as the SNPs)
+bed_file <- file.path(PROJECT_DIR, "files/annotation/snp.bed")                         # BED with genomic SNPs (0-based, half-open)
+gene_symbol <- "TNFAIP3"                      # A20
+
+# --------- Map symbol → Ensembl (for sanity check) ----------
+ens <- AnnotationDbi::select(
+  org.Hs.eg.db, keys = gene_symbol, keytype = "SYMBOL",
+  columns = c("ENSEMBL","ENTREZID")
+) %>% distinct()
+message("Mapping: ", paste0(gene_symbol, " → ENSEMBL: ",
+                            paste(na.omit(ens$ENSEMBL), collapse = ", ")))
+
+# --------- Import only the gene of interest from GTF --------
+gtf <- import(gtf_file)
+
+# Prefer filtering by gene_name when present; otherwise gene_id (stripping version)
+meta <- mcols(gtf)
+has_name <- "gene_name" %in% colnames(meta)
+if (has_name) {
+  gr_gene <- gtf[meta$gene_name == gene_symbol &
+                   meta$type %in% c("transcript","exon","CDS","five_prime_UTR","three_prime_UTR")]
+} else {
+  # fallback: use Ensembl ID (no version)
+  ensgs <- sub("\\..*$","", na.omit(ens$ENSEMBL))
+  gr_gene <- gtf[sub("\\..*$","", meta$gene_id) %in% ensgs &
+                   meta$type %in% c("transcript","exon","CDS","five_prime_UTR","three_prime_UTR")]
+}
+
+stopifnot(length(gr_gene) > 0)
+
+# Build a TxDb from the subset (fast)
+# makeTxDbFromGRanges() moved from GenomicFeatures to txdbmaker (Bioconductor 3.19)
+make_txdb <- if ("makeTxDbFromGRanges" %in% getNamespaceExports("GenomicFeatures")) GenomicFeatures::makeTxDbFromGRanges else txdbmaker::makeTxDbFromGRanges
+txdb <- make_txdb(gr_gene)
+
+# --------- Pick canonical transcript (longest CDS) ----------
+cds_by_tx <- cdsBy(txdb, by = "tx", use.names = TRUE)
+cds_len <- sapply(cds_by_tx, function(gr) sum(width(gr)))
+tx_id <- names(which.max(cds_len))
+cds <- cds_by_tx[[tx_id]]
+
+# Order CDS blocks in transcription order
+tx_strand <- as.character(unique(strand(cds)))
+if (tx_strand == "+") cds <- cds[order(start(cds))] else cds <- cds[order(end(cds), decreasing = TRUE)]
+
+cds$cds_rank <- seq_along(cds)
+
+# 5' UTR (optional, for display at negative x)
+utr5_all <- fiveUTRsByTranscript(txdb)
+utr5 <- utr5_all[[tx_id]]
+utr5_nt <- if (!is.null(utr5) && length(utr5)>0) sum(width(utr5)) else 0
+utr5_aa_width <- utr5_nt / 3
+
+# --------- Convert CDS to amino-acid coordinates ------------
+nt_widths <- width(cds)
+nt_cum_start <- c(0, head(cumsum(nt_widths), -1))    # 0-based
+aa_xmin <- nt_cum_start / 3
+aa_xmax <- cumsum(nt_widths) / 3
+total_aa <- floor(sum(nt_widths) / 3)
+
+exons_df <- tibble(
+  label = as.character(seq_along(nt_widths)),
+  xmin = aa_xmin, xmax = aa_xmax,
+  xmid = (aa_xmin + aa_xmax)/2
+)
+
+# --------- Domains (AA positions; tweak if you have curated ranges) ----------
+# These are widely used approximate coordinates for human TNFAIP3 (UniProt Q9Y2H2-like)
+domains <- tribble(
+  ~name, ~xmin, ~xmax, ~fill,
+  "5'UTR",   -utr5_aa_width, 0,         "#d9d9d9",
+  "OTU",      1,   370,                 "#79c2ad",
+  "ZnF1",   366,   417,                 "#e5966c",
+  "ZnF2",   499,   539,                 "#8aa3cf",
+  "ZnF3",   543,   582,                 "#d98fb3",
+  "ZnF4",   594,   634,                 "#9ec46b",
+  "ZnF5",   636,   676,                 "#f2d24c",
+  "ZnF6",   681,   725,                 "#d6bf90"
+) %>%
+  mutate(ymin = 1 - 0.35, ymax = 1 + 0.35, xmid = (xmin + xmax)/2)
+
+# --------- Map which exon(s) each domain overlaps -----------
+overlap_exons <- function(dmin, dmax, exons) {
+  which(exons$xmin < dmax & exons$xmax > dmin)
+}
+pairs <- map2_df(domains$xmin, domains$xmax, ~tibble(exon = overlap_exons(.x, .y, exons_df))) %>%
+  mutate(domain = rep(domains$name, times = lengths(map2(domains$xmin, domains$xmax, ~overlap_exons(.x,.y, exons_df))))) %>%
+  filter(domain != "5'UTR") %>%
+  left_join(exons_df %>% mutate(exon = as.integer(label)), by = "exon") %>%
+  left_join(domains %>% dplyr::select(domain = name, x1 = xmid), by = "domain") %>%
+  transmute(x0 = xmid, y0 = 1.75, x1 = x1, y1 = 1 + 0.35 + 0.05, domain)
+
+# --------- SNPs: read BED (genomic) and map to AA positions --
+# Expect BED with at least: chrom, start, end (0-based, half-open).
+# Only coding SNPs on this transcript are kept.
+if (file.exists(bed_file)) {
+  snp_tbl <- read_tsv(bed_file, col_names = FALSE, comment = "#", show_col_types = FALSE)
+  colnames(snp_tbl)[1:3] <- c("seqnames","start0","end0")
+  if (ncol(snp_tbl) >= 4) colnames(snp_tbl)[4] <- "id"
+  snp_gr <- GRanges(
+    seqnames = snp_tbl$seqnames,
+    ranges   = IRanges(start = snp_tbl$start0 + 1, end = snp_tbl$start0 + 1), # point SNP from 0-based
+    id       = if ("id" %in% names(snp_tbl)) snp_tbl$id else paste0("SNP", seq_len(nrow(snp_tbl)))
+  )
+
+  # Overlap SNPs with CDS blocks of selected transcript
+  hits <- findOverlaps(snp_gr, cds, ignore.strand = FALSE)
+  if (length(hits) > 0) {
+    q <- queryHits(hits); s <- subjectHits(hits)
+    # cumulative nt before each CDS block
+    nt_before <- nt_cum_start[cds$cds_rank]
+    # distance within the overlapped CDS block (1-based in tx orientation)
+    within <- if (tx_strand == "+") {
+      start(snp_gr)[q] - start(cds)[s] + 1
+    } else {
+      end(cds)[s] - start(snp_gr)[q] + 1
+    }
+    cds_nt_pos0 <- nt_before[s] + within - 1  # 0-based nucleotide offset in CDS
+    snps_df <- tibble(
+      id  = mcols(snp_gr)$id[q],
+      pos = cds_nt_pos0 / 3,                  # 0-based AA coordinate (center of lollipop)
+      label_y = 0.82
+    ) %>% filter(pos >= 0, pos <= total_aa)
+  } else {
+    snps_df <- tibble(id = character(0), pos = numeric(0), label_y = numeric(0))
+  }
+} else {
+  # demo SNPs if no BED file is present
+  snps_df <- tibble(
+    id = paste0("rs", 1:6),
+    pos = c(75, 210, 402, 512, 612, 735),
+    label_y = 0.82
+  )
+}
+
+# --------- Build plotting data for exons --------------------
+exon_frames <- tribble(
+  ~xmin, ~xmax, ~ymin, ~ymax,
+  0, total_aa, 1.75, 2.35
+)
+
+exons_plot <- exons_df %>%
+  mutate(ymin = 2 - 0.18, ymax = 2 + 0.18)
+
+# --------- Draw --------------------------------------------
+p <- ggplot() +
+  # frame around the exon track
+  geom_rect(data = exon_frames,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+            fill = NA, color = "black", linewidth = 1) +
+  # exons (on AA axis)
+  geom_rect(data = exons_plot,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+            fill = "#d6e4f0", color = "black") +
+  geom_text(data = exons_plot,
+            aes(x = xmid, y = 2, label = label), size = 3) +
+  # domains
+  geom_rect(data = domains,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = fill),
+            color = "black", linewidth = 0.6, show.legend = FALSE) +
+  scale_fill_identity() +
+  geom_text(data = filter(domains, name != "5'UTR"),
+            aes(x = xmid, y = 1, label = name), size = 3) +
+  geom_text(data = filter(domains, name == "5'UTR"),
+            aes(x = xmin + (xmax - xmin)/2, y = 1, label = name), size = 3) +
+  # dotted connectors (exon → domain)
+  geom_curve(data = pairs,
+             aes(x = x0, y = y0, xend = x1, yend = y1),
+             curvature = -0.25, linetype = "dotted", linewidth = 0.5) +
+  # SNP lollipops (below domains)
+  geom_segment(data = snps_df,
+               aes(x = pos, xend = pos, y = 0.45, yend = 0.78), linewidth = 0.35) +
+  geom_point(data = snps_df,
+             aes(x = pos, y = 0.82), size = 2.2, shape = 21, fill = "white") +
+  # labels
+  labs(
+    title = "TNFAIP3 (A20): Exon–Domain Map",
+    x = "Amino Acid Position", y = NULL,
+    subtitle = paste0("Transcript: ", tx_id, " (strand ", tx_strand, "); length ~", total_aa, " aa")
+  ) +
+  coord_cartesian(xlim = c(min(-utr5_aa_width, 0), max(total_aa, 800))) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold"),
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank()
+  )
+
+print(p)
+```
+```{r}
+
+txdb <- TxDb.Hsapiens.UCSC.hg38.knownGene
+tx   <- transcripts(txdb, columns = c("tx_id", "tx_name", "gene_id"))
+
+# --- Make a clean SYMBOL vector aligned to each transcript row ---
+gid <- as.character(mcols(tx)$gene_id)
+
+# Map once on UNIQUE ids, collapse multi-maps to the first (change to "CharacterList" if you prefer)
+sym_lookup <- AnnotationDbi::mapIds(
+  org.Hs.eg.db,
+  keys     = unique(gid[!is.na(gid)]),
+  keytype  = "ENTREZID",
+  column   = "SYMBOL",
+  multiVals = "first"
+)
+
+# Reindex lookup back to each transcript; result is a plain character vector
+mcols(tx)$gene_symbol <- unname(sym_lookup[gid])
+
+# sanity check: this should print a simple character vector, not a list
+head(mcols(tx)$gene_symbol)
+# Pick TNFAIP3 transcripts
+tx_gene <- tx[!is.na(mcols(tx)$gene_symbol) & mcols(tx)$gene_symbol == "TNFAIP3"]
+if (length(tx_gene) == 0) stop("No transcripts for TNFAIP3 in this TxDb.")
+
+# Choose the longest transcript span (pre-mRNA)
+sel_tx <- tx_gene[ which.max(width(tx_gene)) ]
+tx_id  <- as.character(mcols(sel_tx)$tx_name)
+chr    <- as.character(seqnames(sel_tx))
+strand_val <- as.character(strand(sel_tx))
+
+# Exons for that transcript
+ex_by_tx <- exonsBy(txdb, by = "tx", use.names = TRUE)
+exs <- ex_by_tx[[tx_id]]
+stopifnot(length(exs) > 0)
+
+# Plot
+ex_df <- tibble(start = start(exs), end = end(exs))
+tx_df <- tibble(start = start(sel_tx), end = end(sel_tx))
+y0 <- 0
+
+p <- ggplot() +
+  geom_segment(data = tx_df, aes(x = start, xend = end, y = y0, yend = y0), linewidth = 0.7) +
+  geom_segment(data = ex_df, aes(x = start, xend = end, y = y0, yend = y0), linewidth = 4) +
+  theme_minimal(base_size = 12) +
+  theme(axis.title.y = element_blank(), axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(), panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank()) +
+  labs(x = "hg38 genomic coordinate",
+       title = paste0("TNFAIP3 pre-mRNA (", chr, ", strand ", strand_val, ", tx_id ", tx_id, ")")) +
+  annotate("text", x = start(sel_tx), y = y0 + 0.15,
+           label = if (strand_val == "+") "5′" else "3′", hjust = 0) +
+  annotate("text", x = end(sel_tx),   y = y0 + 0.15,
+           label = if (strand_val == "+") "3′" else "5′", hjust = 1)
+
+print(p)
+
+```
+
+```{r}
+# Example: replace with your coordinate
+snp_chr <- "chr6"
+snp_pos <- 137871211
+
+if (!startsWith(snp_chr, "chr")) snp_chr <- paste0("chr", snp_chr)
+if (snp_chr == chr) {
+  snp <- GRanges(seqnames = snp_chr, ranges = IRanges(snp_pos, snp_pos))
+  in_tx   <- countOverlaps(snp, sel_tx) > 0
+  in_exon <- countOverlaps(snp, exs) > 0
+  context <- if (!in_tx) "outside transcript" else if (in_exon) "exonic" else "intronic"
+  b <- sort(unique(c(start(exs), end(exs))))
+  d_to_splice <- if (length(b)) snp_pos - b[which.min(abs(b - snp_pos))] else NA_integer_
+
+  p <- p +
+    geom_segment(aes(x = snp_pos, xend = snp_pos, y = y0, yend = y0 + 0.6), linewidth = 0.7) +
+    geom_point(aes(x = snp_pos, y = y0 + 0.6), size = 2) +
+    annotate("text", x = snp_pos, y = y0 + 0.72,
+             label = paste0("SNP: ", context,
+                            if (!is.na(d_to_splice)) paste0(" (", abs(d_to_splice), " bp from splice)")),
+             vjust = 0)
+  print(p)
+} else {
+  warning("SNP chr and transcript chr differ; SNP not plotted.")
+}
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

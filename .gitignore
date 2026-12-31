@@ -29,11 +29,11 @@ private/
 pipeline/*.html
 # reports kept out of the repository: duplicates of the analysis reports, or not used in the paper
 reports/pipeline/
-reports/analysis/r_analysis/5_spectra.html
-reports/analysis/r_analysis/7_milo.html
+reports/analysis/06_not_in_paper/
 reports/**/*_files/
+bash/config.sh
 # written by the notebooks; the copies to use are in results/tables
-analysis/r_analysis/supptable*.xlsx
+analysis/**/supptable*.xlsx
 *.nb.html
 
 # OS / editor

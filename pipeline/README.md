@@ -13,7 +13,7 @@ All participant samples are referred to by de-identified IDs only (`config/sampl
 ## Relation to the figure code
 
 This pipeline is a portable re-implementation. The published figures were made by
-[`analysis/r_analysis/`](../analysis/README.md), which is the primary route. To match those figures, step 02
+[`analysis/`](../analysis/README.md), which is the primary route. To match those figures, step 02
 replaces its own UMAP with the published coordinates (`use_published_umap: true` in `config.yml`); its computed
 UMAP is kept as `umap.computed`. Set the option to `false` to use the recomputed layout.
 
@@ -35,7 +35,7 @@ UMAP layouts depend on package versions (Seurat, uwot, irlba), so a re-run on an
 different even with the same seeds. By default (`use_published_umap: true`) step 02 therefore takes the UMAP
 coordinates from the published processed matrix, matched by cell name, so the figures and the UMAP-based label
 smoothing are identical to the published analysis. The newly computed UMAP is kept as `umap.computed`. The figure panels
-(`analysis/figures/fig_umap.py`) are drawn from the coordinates stored in the published processed matrix, so they
+(`analysis/shared/fig_umap.py`) are drawn from the coordinates stored in the published processed matrix, so they
 always match the paper.
 
 ## Running it

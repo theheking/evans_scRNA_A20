@@ -1,0 +1,615 @@
+---
+title: "2.3 Variants and allele-specific expression"
+output: pdf_document
+date: "2025-08-06"
+---
+
+```{r project-dir, include=FALSE}
+# Folder holding the data and pipeline results (results/objects, results/processed, files/ ...).
+# Defaults to the repository root; override with the EVANS_PROJECT_DIR environment variable.
+PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), "../..")))
+# Bioconductor and other packages also export select(), filter(), count(), rename() ... ; whichever is
+# attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
+for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
+  assign(fn, getExportedValue("dplyr", fn))
+```
+
+
+```{r setup, include=FALSE}
+library(ggpubr)
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(stringr)
+library(Gviz)
+library(Rsamtools)
+library(GenomicRanges)
+library(org.Hs.eg.db)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+library(IRanges)
+library(GenomicAlignments)
+library(Rsamtools)
+
+```
+
+
+
+
+
+Read in 
+```{r}
+concat_phased_filtered_clinical <- read_table(file.path(PROJECT_DIR, "files/monopgen/concat.phased.filtered.clinical.txt"))
+head(concat_phased_filtered_clinical)
+print(dim(concat_phased_filtered_clinical))
+```
+
+
+```{r}
+library(GO.db)
+library(AnnotationDbi)
+library(org.Hs.eg.db)  # human gene annotations
+
+# Step 1: Search GO terms related to NF-kappaB
+go_terms <- grep("NF-kappaB", Term(GOTERM), value = TRUE)
+go_ids   <- names(grep("NF-kappaB", Term(GOTERM), value = TRUE))
+
+# Inspect the matched GO terms and IDs
+go_terms
+go_ids
+
+# Step 2: For each GO ID, retrieve mapped Entrez IDs
+entrez_list <- lapply(go_ids, function(goid) {
+  mapped_genes <- as.list(org.Hs.egGO2ALLEGS[[goid]])
+  unlist(mapped_genes)
+})
+entrez_ids <- unique(unlist(entrez_list))
+
+# Step 3: Map Entrez IDs to gene symbols
+gene_symbols <- mapIds(org.Hs.eg.db,
+                       keys = entrez_ids,
+                       keytype = "ENTREZID",
+                       column = "SYMBOL")
+
+# Final list of NFKB-related genes
+gene_symbols_nfkb <- unique(na.omit(gene_symbols))
+
+#repeat but for all to do with immune dysfunction
+
+# Step 1: Search GO terms related to NF-kappaB
+go_terms <- grep("immune", Term(GOTERM), value = TRUE)
+go_ids   <- names(grep("immune", Term(GOTERM), value = TRUE))
+
+# Inspect the matched GO terms and IDs
+go_terms
+go_ids
+
+# Step 2: For each GO ID, retrieve mapped Entrez IDs
+entrez_list <- lapply(go_ids, function(goid) {
+  mapped_genes <- as.list(org.Hs.egGO2ALLEGS[[goid]])
+  unlist(mapped_genes)
+})
+entrez_ids <- unique(unlist(entrez_list))
+
+# Step 3: Map Entrez IDs to gene symbols
+gene_symbols <- mapIds(org.Hs.eg.db,
+                       keys = entrez_ids,
+                       keytype = "ENTREZID",
+                       column = "SYMBOL")
+
+# Final list of NFKB-related genes
+gene_symbols_imm <- unique(na.omit(gene_symbols))
+
+```
+
+
+
+
+```{r}
+infile   <- file.path(PROJECT_DIR, "files/monopgen/concat.phased.filtered.clinical.txt")
+out_pref <- "monopgen"
+tnfaip3_chr = "6"
+tnfaip3_window_kb = 300
+
+canon_names <- function(x) x %>% str_replace_all(" ", "_") %>% str_replace_all("\\.+", "_")
+getcol <- function(cols, ...) {
+  cand <- tolower(unlist(list(...)))
+  hit  <- names(cols)[match(cand, tolower(names(cols)))]
+  hit  <- hit[!is.na(hit)]
+  if (length(hit)) hit[1] else NA_character_
+}
+min_af <- function(x) {
+  xs <- unlist(strsplit(as.character(x), "[,|]"))
+  xs <- xs[nzchar(xs) & xs != "-"]
+  xs <- suppressWarnings(as.numeric(xs))
+  xs <- xs[!is.na(xs)]
+  ifelse(length(xs), min(xs), NA_real_)
+}
+sift_points <- function(s) {
+  s <- tolower(trimws(s)); if (grepl("deleterious", s)) 30 else 0
+}
+poly_points <- function(p) {
+  p <- tolower(trimws(p))
+  if (grepl("probably_damaging", p)) 20 else if (grepl("possibly_damaging", p)) 10 else if (grepl("benign", p)) -5 else 0
+}
+af_points <- function(a) {
+  if (is.na(a)) return(0)
+  if (a <= 1e-5) 60 else if (a <= 1e-4) 40 else if (a <= 1e-3) 25 else if (a <= 1e-2) 10 else 0
+}
+enformer_points <- function(sad, sar) {
+  v <- c(sad, sar)
+  v <- suppressWarnings(as.numeric(v)); v <- v[!is.na(v)]
+  if (!length(v)) return(0)
+  sum(pmin(abs(v)*10, 50))  # cap influence
+}
+parse_chr_pos <- function(loc) {
+  m <- str_match(as.character(loc), "([0-9XYMxy]+):(\\d+)-")
+  if (is.na(m[1,1])) c(NA_character_, NA_real_) else c(m[1,2], as.numeric(m[1,3]))
+}
+
+# nfkb_core <- toupper(c(
+#   "NFKB1","NFKB2","RELA","RELB","REL",
+#   "IKBKB","IKBKG","IKBKA","NFKBIA","NFKBIZ","TNIP1","TNIP2","TNFAIP3",
+#   "CHUK","MAP3K7","TAB2","TAB3","RIPK1","TRAF2","TRAF6","TLR4","MYD88","IRAK1","IRAK4",
+#   "TNFRSF1A","TNFRSF1B","TNFRSF18","TNFRSF4"
+# ))
+nfkb_core <- gene_symbols_nfkb
+
+#can you use gene ontology of nfkb core genes to find more?
+# Load packages
+prev <- c("DNAAF1","MBTPS1","SLC38A8")
+
+
+impact_map <- c(HIGH=200, MODERATE=100, LOW=20, MODIFIER=5)
+cons_bumps <- c(
+  splice_acceptor_variant=300, splice_donor_variant=300,
+  stop_gained=300, frameshift_variant=300, start_lost=250, stop_lost=250,
+  missense_variant=80, splice_region_variant=60, regulatory_region_variant=40,
+  `5_prime_UTR_variant`=20, `3_prime_UTR_variant`=20,
+  upstream_gene_variant=10, downstream_gene_variant=10
+)
+clin_map <- c(
+  pathogenic=200, likely_pathogenic=150,
+  conflicting_interpretations_of_pathogenicity=50,
+  uncertain_significance=10,
+  likely_benign=-50, benign=-100
+)
+
+df <- read_tsv(infile, show_col_types = FALSE, progress = FALSE)
+names(df) <- canon_names(names(df))
+cols <- setNames(names(df), names(df))
+
+col_symbol <- getcol(cols, "symbol")
+col_loc    <- getcol(cols, "location")
+col_impact <- getcol(cols, "impact")
+col_consq  <- getcol(cols, "consequence")
+col_af     <- getcol(cols, "af")
+col_clnsig <- getcol(cols, "clin_sig", "clinsig", "clinical_significance")
+col_hgvsp  <- getcol(cols, "hgvsp")
+col_hgvsc  <- getcol(cols, "hgvsc")
+col_sift   <- getcol(cols, "sift")
+col_poly   <- getcol(cols, "polyphen")
+col_sad    <- getcol(cols, "enformer_sad")
+col_sar    <- getcol(cols, "enformer_sar")
+col_tf     <- getcol(cols, "transcription_factors")
+col_motif  <- getcol(cols, "motif_name")
+col_msc    <- getcol(cols, "motif_score_change")
+col_upl    <- getcol(cols, "uploaded_variation")
+col_allele <- getcol(cols, "uploaded_allele", "allele")
+col_exist  <- getcol(cols, "existing_variation")
+
+req <- c(col_symbol, col_loc, col_impact, col_consq)
+if (any(is.na(req))) stop("Missing required columns: need SYMBOL, Location, IMPACT, Consequence (case-insensitive).")
+
+
+```
+
+```{r}
+variant_id <- if (!is.na(col_upl)) df[[col_upl]] else paste0(df[[col_loc]], "|", if (!is.na(col_allele)) df[[col_allele]] else "")
+AF_min <- if (!is.na(col_af)) vapply(df[[col_af]], min_af, numeric(1)) else rep(NA_real_, nrow(df))
+
+
+
+impact_pts <- ifelse(toupper(df[[col_impact]]) %in% names(impact_map),
+                     unname(impact_map[toupper(df[[col_impact]])]), 0)
+
+cons_pts <- vapply(as.character(df[[col_consq]]), function(s) {
+  # sum bumps for any matching keywords
+  sum(unname(cons_bumps[sapply(names(cons_bumps), function(k) grepl(k, s, fixed=TRUE))]), na.rm=TRUE)
+}, numeric(1))
+
+clin_pts <- if (!is.na(col_clnsig)) {
+  vapply(df[[col_clnsig]], function(s) {
+    s <- tolower(as.character(s)); mx <- 0
+    for (nm in names(clin_map)) if (grepl(nm, s, fixed=TRUE)) mx <- max(mx, clin_map[[nm]])
+    mx
+  }, numeric(1))
+} else rep(0, nrow(df))
+
+sift_pts <- if (!is.na(col_sift)) vapply(df[[col_sift]], sift_points, numeric(1)) else rep(0, nrow(df))
+poly_pts <- if (!is.na(col_poly)) vapply(df[[col_poly]], poly_points, numeric(1)) else rep(0, nrow(df))
+af_pts   <- vapply(AF_min, af_points, numeric(1))
+enf_pts  <- if (!is.na(col_sad) || !is.na(col_sar)) {
+  sapply(seq_len(nrow(df)), function(i) enformer_points(df[[col_sad]][i], df[[col_sar]][i])) } else rep(0, nrow(df))
+
+SYMBOL_U <- toupper(as.character(df[[col_symbol]]))
+is_TNFAIP3_gene <- as.integer(SYMBOL_U == "TNFAIP3")
+is_NFKB_core    <- as.integer(SYMBOL_U %in% nfkb_core)
+hits_NFKB_motif <- if (!is.na(col_tf)) as.integer(str_detect(df[[col_tf]], regex("NFKB|RELA|NFKB1|NFKB2|\\bREL\\b", ignore_case = TRUE))) else 0L
+is_OTHER_pathogenic_variant <- as.integer(SYMBOL_U %in% prev)
+chrpos <- t(vapply(df[[col_loc]], parse_chr_pos, character(2)))
+chr <- chrpos[,1]; pos <- suppressWarnings(as.numeric(chrpos[,2]))
+is_immune_dysfunction <- as.integer(SYMBOL_U %in% gene_symbols_imm)
+# TNFAIP3 window (±kb) – if gene rows exist, center on them; else fallback by chr param
+tnfa_idx <- which(is_TNFAIP3_gene == 1 & !is.na(pos))
+```
+
+```{r}
+
+if (length(tnfa_idx)) {
+  win_min <- min(pos[tnfa_idx], na.rm=TRUE) - tnfaip3_window_kb*1000
+  win_max <- max(pos[tnfa_idx], na.rm=TRUE) + tnfaip3_window_kb*1000
+  chr_ref <- unique(chr[tnfa_idx])[1] } else {
+    win_min <- 138000000; win_max <- 138400000
+  chr_ref <-tnfaip3_chr }
+
+
+near_TNFAIP3_window <- as.integer(chr == chr_ref & !is.na(pos) & pos >= win_min & pos <= win_max)
+
+priority_score_row <-
+  impact_pts + cons_pts + clin_pts + af_pts + sift_pts + poly_pts + enf_pts +
+  is_TNFAIP3_gene*120 + near_TNFAIP3_window*60 + hits_NFKB_motif*40 + is_NFKB_core*25
+
+tbl <- tibble(
+  variant_id,
+  location = df[[col_loc]],
+  allele   = if (!is.na(col_allele)) df[[col_allele]] else NA_character_,
+  existing_variation = if (!is.na(col_exist)) df[[col_exist]] else NA_character_,
+  chr, pos,
+  impact      = df[[col_impact]],
+  consequence = df[[col_consq]],
+  genes       = df[[col_symbol]],
+  HGVSp       = if (!is.na(col_hgvsp)) df[[col_hgvsp]] else NA_character_,
+  HGVSc       = if (!is.na(col_hgvsc)) df[[col_hgvsc]] else NA_character_,
+  clin_sig    = if (!is.na(col_clnsig)) df[[col_clnsig]] else NA_character_,
+  AF_min,
+  SIFT        = if (!is.na(col_sift)) df[[col_sift]] else NA_character_,
+  PolyPhen    = if (!is.na(col_poly)) df[[col_poly]] else NA_character_,
+  Enformer_SAD = if (!is.na(col_sad)) df[[col_sad]] else NA_character_,
+  Enformer_SAR = if (!is.na(col_sar)) df[[col_sar]] else NA_character_,
+  is_TNFAIP3_gene     = is_TNFAIP3_gene,
+  near_TNFAIP3_window = near_TNFAIP3_window,
+  hits_NFKB_motif     = hits_NFKB_motif,
+  is_NFKB_core_gene   = is_NFKB_core,
+  priority_score_row  = priority_score_row,
+  is_OTHER_pathogenic_variant = is_OTHER_pathogenic_variant,
+  is_immune_dysfunction = is_immune_dysfunction
+)
+
+pri <- tbl %>%
+  group_by(variant_id) %>%
+  slice_max(priority_score_row, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  arrange(desc(priority_score_row)) %>%
+  dplyr::rename(priority_score = priority_score_row)
+
+# write outputs
+out_main <- paste0(out_pref, ".prioritised.tsv")
+out_sum  <- paste0(out_pref, ".summary.tsv")
+write_tsv(pri, out_main)
+
+summary_df <- tibble(
+  total_variants         = nrow(pri),
+  TNFAIP3_gene_variants  = sum(pri$is_TNFAIP3_gene == 1, na.rm=TRUE),
+  near_TNFAIP3_window    = sum(pri$near_TNFAIP3_window == 1, na.rm=TRUE),
+  NFKB_motif_hits        = sum(pri$hits_NFKB_motif == 1, na.rm=TRUE),
+  NFKB_core_genes        = sum(pri$is_NFKB_core_gene == 1, na.rm=TRUE),
+  immune_dysfunction_genes = sum(pri$is_immune_dysfunction == 1, na.rm=TRUE),
+  pathogenic_variants    = sum(pri$is_OTHER_pathogenic_variant == 1, na.rm=TRUE)
+)
+summary_df
+```
+
+
+```{r}
+topn <- pri %>% slice_head(n = 30) %>%
+  mutate(label = paste0(genes, " ", ifelse(!is.na(HGVSp) & HGVSp!="", HGVSp, "")))
+ggplot(topn, aes(x = reorder(label, priority_score), y = priority_score,
+                 fill = forcats::fct_relevel(toupper(impact), "HIGH","MODERATE","LOW","MODIFIER"))) +
+  geom_col() + coord_flip() +
+  labs(x = NULL, y = "Priority score", fill = "IMPACT",
+       title = "Top 30 prioritised variants")
+```
+```{r}
+#can you make.a plot of the number of lines in the concat.ohased.filtered.vcf.gz file, then of the number of lines in the concat.phased.filtered.clinical.txt file, then of the number of lines in the monopgen.prioritised.tsv file
+library(R.utils)
+
+#within pri can you show the categories of using an upset plot 
+library(ggvenn)
+#make a new column that is binary if benigen in column clin_sig and uncertain_significance
+pri <- pri %>% 
+  mutate(is_benign = ifelse(grepl("benign", tolower(clin_sig)), 1, 0),
+         is_uncertain_significance = ifelse(grepl("uncertain_significance", tolower(clin_sig)), 1, 0), 
+         is_possibly_damaging = ifelse(grepl("possibly_damaging", tolower(PolyPhen)), 1, 0),
+         is_benign_pol = ifelse(grepl("benign", tolower(PolyPhen)), 1, 0)) 
+
+venn_data <- pri %>%
+  dplyr::select(is_TNFAIP3_gene, is_possibly_damaging,is_benign_pol,is_benign,is_uncertain_significance, near_TNFAIP3_window, hits_NFKB_motif, is_NFKB_core_gene, is_immune_dysfunction, is_OTHER_pathogenic_variant) %>%
+  mutate(across(everything(), as.logical)) %>% #dropcolumn in sum to 0
+  as.data.frame()
+#remove coliumn if all flase
+venn_data <- venn_data[, colSums(venn_data) > 0]
+colnames(venn_data)
+#plot
+ggvenn(venn_data,c("is_immune_dysfunction","is_NFKB_core_gene","is_uncertain_significance","is_possibly_damaging"),
+       stroke_size = 0.5, set_name_size = 4,
+       show_stats = "c") 
+
+```
+
+
+
+
+#find the variants involved in immune dysre 
+```{r}
+overlap_genes <- c("MBTPS1" ,"HSDL1" , "DNAAF1", "TAF1C",  "ADAD2" , "KCNG4", "WFDC1","KCNG3","ATP2C2" )
+#filter for genes that are TRUE in is_immune_dysfunction and is_possibly
+pri %>% filter(is_immune_dysfunction == 1 & is_possibly_damaging == 1)
+
+```
+
+
+
+
+```{r}
+pri %>%
+  mutate(impact = forcats::fct_relevel(toupper(impact), "HIGH","MODERATE","LOW","MODIFIER"),
+         gene_first = str_replace(genes, ";.*$", "")) %>%
+  dplyr::count(gene_first, impact, sort = TRUE) %>%
+  slice_max(n, n = 25) %>%
+  ggplot(aes(n, reorder(gene_first, n), fill = impact)) +
+  geom_col() + labs(x = "Variant count", y = NULL, title = "Top genes by prioritised variants")
+```
+
+
+
+```{r}
+
+  ggplot(pri, aes(x = pos, y = priority_score,
+                   colour = factor(is_immune_dysfunction))) +
+    geom_point(alpha = 0.8) +
+    scale_color_manual(values = c("0"="grey60","1"="black"),
+                       labels = c("Outside window","Inside window")) +
+    labs(x = paste0("chr", tnfaip3_chr, " is_NFKB_core_gene"),
+         y = "Priority score",
+         colour = paste0("±", tnfaip3_window_kb, " kb of TNFAIP3"),
+         title = "Priority scores on chr6")
+
+```
+
+
+#check the other NFKB core genes
+```{r}
+pri %>% filter(is_NFKB_core_gene == 1) %>%
+  mutate(impact = forcats::fct_relevel(toupper(impact), "HIGH","MODERATE","LOW","MODIFIER")) %>%
+  dplyr::count(genes, impact, sort = TRUE) %>%
+  slice_max(n, n = 25) %>%
+  ggplot(aes(n, reorder(genes, n), fill = impact)) +
+  geom_col() + labs(x = "Variant count", y = NULL, title = "Top NFKB core genes by prioritised variants")
+```
+
+
+Check if 
+
+```{r}
+#check if  present in pri
+partners <- c("MBTPS1","MBTPS2","SCAP","SREBF1","SREBF2","ATF6")
+pri %>% filter(genes %in% partners)
+```
+
+
+
+```{r}
+ggplot(pri, aes(x = hits_NFKB_motif, y = priority_score)) +
+  geom_boxplot(outlier.alpha = 0.2) +
+  scale_x_continuous(breaks = c(0,1), labels = c("No NF-κB TF hit","NF-κB TF hit")) +
+  labs(x = NULL, y = "Priority score", title = "Effect of NF-κB motif hits on priority")
+```
+
+
+
+
+
+
+
+
+
+#How to show allelilic sppecific expression 
+
+```{r}
+in_tsv <- file.path(PROJECT_DIR, "files/pseudobulk_whippet/ASE_mega.tsv")
+# ---- Load ----
+df <- read_tsv(in_tsv, guess_max = 1e6, progress = FALSE)
+
+# ---- Standardize column names & map expected fields ----
+names(df) <- tolower(names(df))
+#remove .sortedByCoord.out. from the sample names
+df$sample <- gsub("\\.sortedByCoord\\.out\\..*", "", df$sample)
+#seperae out patient P1_postSCTx  and celltype CD8+_T_cells from the sample name P1_postSCTx_CD8+_T_cells
+
+df$patient <- sapply(strsplit(df$sample, "_"), "[", 1)
+
+#check if P1 _PRE or P1_postSCTx present 
+df$patient <- ifelse(grepl("P1_preSCTx", df$sample), "P1_preSCTx",
+                                    ifelse(grepl("P1_postSCTx", df$sample), "P1_postSCTx",  df$patient))
+
+#extract  the celltype
+df$celltype <- ifelse(grepl("NK_cells", df$sample), "NK_cells",
+                                    ifelse(grepl("B_cells", df$sample), "B_cells",
+                                           ifelse(grepl("Eosinophils", df$sample), "Eosinophils",
+                                                  ifelse(grepl("CD8", df$sample), "CD8",
+                                                         ifelse(grepl("CD4", df$sample), "CD4",
+                                                                ifelse(grepl("Monocytes",df$sample), "Monocytes",
+                                                                       ifelse(grepl("Erythrocytes",df$sample),"Erythrocytes",
+                                                                              ifelse(grepl("Neutrophils", df$sample), "Neutrophils",
+                                                                                     ifelse(grepl("HSC", df$sample),"HSC", "NA")))))))))
+
+#drop NA
+
+df <- df %>% filter(celltype != "NA")
+#melt df to have counts of refcount and altcount
+df_melt <- df %>%
+  tidyr::pivot_longer(cols = c(refcount, altcount), names_to = "allele", values_to = "count") %>%
+  mutate(allele = ifelse(allele == "refcount", "Reference", "Alternative"))
+```
+
+
+```{r}
+#order patients
+df_melt$patient <- factor(df_melt$patient, levels = c("P1_preSCTx",  "BROTHER", "MOTHER", "FATHER","P1_postSCTx"))
+
+#order put P1_preSCTx first
+#plot the proportion
+p <- df_melt %>% filter (celltype %in% c("CD4","CD8")) %>% 
+  filter(position ==137871211) %>%
+  ggplot( aes(x = patient, y = count, fill = allele )) +
+  geom_col(position = "stack") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Proportion of TNFAIP3 isoforms in different cell types",
+       x = "Patient",
+       y = "Tpm") +
+  facet_wrap(~celltype, scales = "free_y")
+figureloc <- file.path(PROJECT_DIR, "results/figures/monopgen/")
+ggsave(paste(figureloc, "4_allele.pdf", sep = ""), plot = p)
+
+p
+```
+
+## Fig. S6A: allele-specific expression at the TNFAIP3 splice-site variant
+
+ALT fraction (altCount / totalCount) at chr6:137,871,211 (A>G) in each individual's pseudobulk for each
+cell type, from GATK ASEReadCounter (`ASE_mega.tsv`, written by `4_whippet_pseudobulk.sh`).
+The dashed line marks 0.5, the expectation for a heterozygous carrier with balanced expression.
+
+The rows labelled `Eosinophils` in `ASE_mega.tsv` carry exactly the same counts as each individual's all-cell
+pseudobulk (the processed data hold only two eosinophils), so they are not an eosinophil measurement and are
+left out here. The published panel included them as unlabelled blue points (non-carrier 0.02, carrier 0.53,
+proband 0.48); set `include_eosinophil_rows <- TRUE` to reproduce that panel exactly.
+
+```{r fig-s6a-ase, fig.width=6, fig.height=4, fig.align='center', out.width='70%'}
+source(file.path(PROJECT_DIR, "analysis/shared/palettes.R"))   # celltype_cols
+include_eosinophil_rows <- FALSE
+
+carrier_of <- c(FATHER = "Non-carrier", P1_postSCTx = "Non-carrier",
+                BROTHER = "Carrier", MOTHER = "Carrier", P1_preSCTx = "Proband")
+celltype_names <- c(B_cells = "B-cells", CD4 = "CD4+ T-cells", CD8 = "CD8+ T-cells", HSC = "HSC",
+                    Monocytes = "Monocytes", NK_cells = "NK cells",
+                    Eosinophils = "All cells (rows labelled Eosinophils)")
+keep_types <- setdiff(names(celltype_names), if (!include_eosinophil_rows) "Eosinophils")
+
+ase_s6a <- df %>%
+  filter(contig == "chr6", position == 137871211, celltype %in% keep_types, totalcount > 0) %>%
+  mutate(alt_frac       = altcount / totalcount,
+         carrier_status = factor(carrier_of[patient], levels = c("Non-carrier", "Carrier", "Proband")),
+         celltype       = unname(celltype_names[celltype])) %>%
+  select(patient, carrier_status, celltype, refcount, altcount, totalcount, alt_frac) %>%
+  arrange(carrier_status, patient, celltype)
+print(ase_s6a)
+write.csv(ase_s6a, paste0(figureloc, "4_allele_fraction_FigS6A.csv"), row.names = FALSE)
+
+s6a_cols <- c(celltype_cols, "All cells (rows labelled Eosinophils)" = "#33a9dc")
+set.seed(1)
+p_s6a <- ggplot(ase_s6a, aes(x = carrier_status, y = alt_frac, colour = celltype)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed") +
+  geom_jitter(width = 0.08, height = 0, size = 2.5) +
+  scale_colour_manual(values = s6a_cols, name = "CellType\nAssignment") +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.25)) +
+  labs(x = NULL, y = "ALT fraction (TNFAIP3)") +
+  theme_minimal() +
+  theme(panel.border = element_rect(fill = NA, colour = "black"))
+ggsave(paste0(figureloc, "4_allele_fraction_FigS6A.pdf"), p_s6a, width = 6, height = 4)
+p_s6a
+```
+
+
+```{r}
+
+ase_tnf <- df %>%
+  mutate(ref = as.integer(refcount), alt = as.integer(altcount),
+         depth = ref + alt) %>%
+  filter(depth >= 10)
+
+ase_tnf <- ase_tnf %>% filter (celltype %in% c("CD8"))
+
+gene_af <- ase_tnf %>%
+  group_by(sample, position,patient) %>%
+  summarise(
+    alt = sum(alt, na.rm = TRUE),
+    ref = sum(ref, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    af = alt / (alt + ref),
+    carrier = case_when(
+      str_detect(sample, regex("FATHER|P1_postSCTx", ignore_case = TRUE)) ~ "Non-carrier",
+      str_detect(sample, regex("P1_preSCTx",  ignore_case = TRUE)) ~ "Proband",
+      TRUE ~ "Carrier"
+    ),
+  ) %>%
+  mutate(
+    carrier  = factor(carrier,  levels = c("Non-carrier","Carrier","Proband")))
+
+
+
+```
+
+
+
+
+
+```{r}
+# Keep positions where all three categories are present (Proband, Carrier, Non-carrier)
+gene_af_filtered <- gene_af %>%
+  filter(!is.na(carrier)) %>%                 # drop NAs so they don't break the count
+  group_by(position) %>%
+  filter(n_distinct(carrier, na.rm = TRUE) == 3) %>%
+  ungroup()
+
+
+gene_af_filtered %>% 
+  ggplot( aes(x = carrier, y = af, fill=)) +
+  geom_point() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Proportion of TNFAIP3 isoforms in different cell types",
+       x = "Patient",
+       y = "Tpm") +
+  facet_wrap(~position, scales = "free_y") 
+```
+
+```{r}
+#I want to find positions where the ASE is significantly high in proband vs non carrier and carrrier 
+gene_af_filtered <- gene_af_filtered %>%
+  group_by(position, carrier) %>%
+  summarise(mean_af = mean(af, na.rm = TRUE), .groups = "drop") %>%
+  tidyr::pivot_wider(names_from = carrier, values_from = mean_af) %>%
+  mutate(
+    diff_proband_noncarrier = Proband - `Non-carrier`,
+    diff_proband_carrier = Proband - Carrier,
+    diff_carrier_noncarrier = Carrier - `Non-carrier`
+  ) %>%
+  filter(diff_proband_noncarrier > 0.1 | diff_proband_carrier > 0.1 | diff_carrier_noncarrier > 0.1) %>%
+  arrange(desc(diff_proband_noncarrier)) %>% #mutate and add rankscore
+  mutate(rank_score = row_number()) 
+```
+
+
+```{r}
+#add this ranked score back to pri merge with pos 
+gene_af_filtered_merge <- gene_af_filtered %>%
+  merge(pri, by.x = "position", by.y = "pos", all.x = TRUE, all.y=TRUE) 
+#get the top 20 
+```
+
+
+
