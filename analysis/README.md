@@ -25,7 +25,8 @@ and Python, used by every notebook, and `fig_umap.py`, which redraws the Fig 2A 
 
 This is the original analysis code, with participant codes replaced by de-identified sample IDs (`P1_preSCTx`,
 `P1_postSCTx`, `MOTHER`, `BROTHER`, `FATHER`; captures `CAP1`–`CAP3`), personal paths replaced by settings, and outputs
-removed. `01_cells/02_clustering.Rmd` loads the cached Harmony object and SingleR predictions behind the published UMAP.
+removed. `01_cells/02_clustering.Rmd` loads the cached Harmony object and SingleR predictions, then uses the published UMAP
+coordinates (`shared/published_umap.R`), because UMAP layouts are not reproducible across package versions.
 
 ## Inputs
 
@@ -37,6 +38,7 @@ outputs in `results/`; git ignores both.
 | `results/objects/03_pbmc_celltype_sctype.rds` | `01_cells/03_celltype_annotation.Rmd` (or `pipeline/03`) |
 | `results/objects/04_pbmc_celltype_analysis.rds` | `01_cells/04_composition_and_correlation.Rmd` (or `pipeline/04`) |
 | `files/cell_metadata.tsv.gz` | ArrayExpress |
+| `files/published_umap.tsv.gz` (Fig 2A coordinates) | `tools/export_published_umap.py`, from the ArrayExpress processed matrix |
 
 ## Rendered reports
 

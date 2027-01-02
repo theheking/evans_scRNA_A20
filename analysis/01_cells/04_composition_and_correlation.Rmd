@@ -21,6 +21,7 @@ PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), 
 # attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
 for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
   assign(fn, getExportedValue("dplyr", fn))
+source(file.path(PROJECT_DIR, "analysis/shared/palettes.R"))   # shared figure colours
 ```
 
 
@@ -149,13 +150,15 @@ knitr::kable(df_members,
 The low-dimensional embedding coordinates are evaluated via a UMAP to assess global cluster structures. Cells are colored by their regularized ScType classification vectors to visualize macro-lineage isolation patterns before downstream cohort slicing.
 
 ```{r, fig.width=12, fig.height=10, fig.align='center', out.width='95%'}
-plot <- DimPlot(pbmc_analysis, reduction = "umap", group.by = c("sctype_classification","family_member"),label=FALSE, cols = pal2, ncol=1, pt.size = 0.5) 
+plot <- DimPlot(pbmc_analysis, reduction = "umap", group.by = "sctype_classification", cols = sctype_cols, pt.size = 0.5) /
+  DimPlot(pbmc_analysis, reduction = "umap", group.by = "family_member", cols = family_cols, pt.size = 0.5)
 plot
 ```
 
 
 ```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
-plot <- DimPlot(pbmc_analysis, reduction = "umap", group.by = c("blueprint_labels","family_member"),label=FALSE, cols = pal2, ncol=1, pt.size = 0.5) 
+plot <- DimPlot(pbmc_analysis, reduction = "umap", group.by = "blueprint_labels", cols = celltype_cols, pt.size = 0.5) /
+  DimPlot(pbmc_analysis, reduction = "umap", group.by = "family_member", cols = family_cols, pt.size = 0.5)
 plot
 ```
 

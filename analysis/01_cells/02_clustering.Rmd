@@ -23,6 +23,7 @@ PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), 
 for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
   assign(fn, getExportedValue("dplyr", fn))
 source(file.path(PROJECT_DIR, "analysis/shared/palettes.R"))   # shared figure colours
+source(file.path(PROJECT_DIR, "analysis/shared/published_umap.R"))   # published Figure 2A coordinates
 ```
 
 
@@ -162,11 +163,6 @@ DimPlot(pbmc10k, reduction = reduction_name, group.by = c("family_member"))
 
 ```
 
-```{r, fig.width=24, fig.height=5, fig.align='center', out.width='95%'}
-
-DimPlot(pbmc10k, reduction = "umap", group.by = c("family_member","Phase"))
-
-```
 
 
 
@@ -295,6 +291,15 @@ a
 ```
 
 
+
+### UMAP coordinates
+UMAP gives a different layout on every machine and package version, so from here on the published coordinates (Fig 2A) are used for the filtered cells. They also define the neighbours for the label smoothing below. The notebook stops if the filtered cells are not exactly the published cells.
+
+```{r published-umap, fig.width=24, fig.height=8, fig.align='center', out.width='95%'}
+pbmc10k <- use_published_umap(pbmc10k, file.path(PROJECT_DIR, "files/published_umap.tsv.gz"))
+DimPlot(pbmc10k, reduction = "umap", group.by = "family_member", cols = family_cols) +
+  DimPlot(pbmc10k, reduction = "umap", group.by = "Phase")
+```
 
 Create a table that shows the number of cells per sample and the number of cells per cluster.
 ```{r}
@@ -622,10 +627,10 @@ pbmc10k$blueprintfine_labels <- smoothed_labels
 
 
 ```{r, fig.width=24, fig.height=10, fig.align='center', out.width='95%'}
-plot1 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("family_member"),label=FALSE, cols = c(pal3))
-plot2 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("blueprint_labels"),label=FALSE, cols = c(pal1,pal2))
+plot1 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("family_member"),label=FALSE, cols = family_cols)
+plot2 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("blueprint_labels"),label=FALSE, cols = celltype_cols)
 
-plot3 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("carrier_status"),label=FALSE, cols = c(pal2))
+plot3 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("carrier_status"),label=FALSE, cols = carrier_cols)
 
 
 plot4 <- DimPlot(pbmc10k, reduction = "umap", group.by = c("blueprintfine_labels"),label=FALSE, cols = c(pal1,pal2))

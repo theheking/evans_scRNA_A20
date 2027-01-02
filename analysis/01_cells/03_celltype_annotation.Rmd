@@ -24,6 +24,7 @@ PROJECT_DIR <- Sys.getenv("EVANS_PROJECT_DIR", normalizePath(file.path(getwd(), 
 # attached last would win. Bind the dplyr versions here so the notebook does not depend on load order.
 for (fn in c("select", "filter", "count", "rename", "mutate", "summarise", "arrange", "distinct"))
   assign(fn, getExportedValue("dplyr", fn))
+source(file.path(PROJECT_DIR, "analysis/shared/palettes.R"))   # shared figure colours
 ```
 
 
@@ -123,7 +124,7 @@ for(j in unique(sctype_scores$cluster)){
   pbmc_analysis@meta.data$sctype_classification[pbmc_analysis@meta.data$seurat_clusters == j] = as.character(cl_type$type[1])
 }
 
-DimPlot(pbmc_analysis, reduction = "umap", label = FALSE, repel = TRUE, group.by = 'sctype_classification')        
+DimPlot(pbmc_analysis, reduction = "umap", label = FALSE, repel = TRUE, group.by = 'sctype_classification', cols = sctype_cols)        
 
 ```
 
@@ -211,7 +212,7 @@ pbmc_analysis$sctype_classification <- smoothed_labels
 The regularized and smoothed ScType classifications are mapped below onto the final low-dimensional coordinate spaces:
 
 ```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
-a <- DimPlot(pbmc_analysis, reduction = "umap", label = TRUE, repel = TRUE, group.by = 'sctype_classification')        
+a <- DimPlot(pbmc_analysis, reduction = "umap", label = TRUE, repel = TRUE, group.by = 'sctype_classification', cols = sctype_cols)        
 a
 ```
 

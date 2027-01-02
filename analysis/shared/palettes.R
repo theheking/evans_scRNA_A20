@@ -34,6 +34,21 @@ celltype_cols <- c("B-cells"      = "#1f78b4",
                    "Neutrophils"  = "#5dc1b4",
                    "Macrophages"  = "#95dfc9")
 
+# Fine cell types (ScType; Figure 2A bottom left)
+sctype_cols <- c("CD8+ NKT-like cells"          = "#f25963",
+                 "Classical Monocytes"          = "#e21d26",
+                 "Memory B cells"               = "#f36d16",
+                 "Memory CD4+ T cells"          = "#7daf29",
+                 "Myeloid Dendritic cells"      = "#2e523b",
+                 "Naive CD4+ T cells"           = "#3eb966",
+                 "Naive CD8+ T cells"           = "#90d8bf",
+                 "Natural killer  cells"        = "#4ac0db",
+                 "Non-classical monocytes"      = "#57a6e0",
+                 "Plasmacytoid Dendritic cells" = "#7c1a20",
+                 "Platelets"                    = "#f9d905",
+                 "Pre-B cells"                  = "#d350ae",
+                 "Progenitor cells"             = "#7a1444")
+
 # MSigDB Hallmark pathway groups (Figure 4E, S8B-C)
 pathway_cols <- c("NF-kB"           = "#DE8E51",
                   "IFN-α"           = "#1C1831",

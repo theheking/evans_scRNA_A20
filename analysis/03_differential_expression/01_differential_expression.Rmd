@@ -772,7 +772,8 @@ print(score_cols)
 
 
 ```{r, fig.width=12, fig.height=5, fig.align='center', out.width='95%'}
-DimPlot(pbmc_analysis, group.by = c("assigned_celltype","carrier_status"),reduction="umap") +
+DimPlot(pbmc_analysis, group.by = "assigned_celltype", reduction = "umap", cols = celltype_cols) +
+DimPlot(pbmc_analysis, group.by = "carrier_status", reduction = "umap", cols = carrier_cols) +
 FeaturePlot(pbmc_analysis, features="NF-kB_score", reduction="umap",order=TRUE)
 ```
 
